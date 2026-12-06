@@ -1464,10 +1464,17 @@ with tempfile.TemporaryDirectory() as tmp_str:
     _git(repo, "commit", "-m", "feat: next commit")
     sha2 = _git(repo, "rev-parse", "HEAD").stdout.strip()
     ctl.queue_commit(repo, sha2, dispatch_now=False, force=True)
+    running_job = ctl.get_running_job(repo)
+    assert running_job is not None and running_job["sha"] == sha2, f"Expected running/queued job for {sha2}, got {running_job}"
+    comment_res = ctl.send_comment_to_running_audit(repo_root=repo, comment="Verify edge cases")
+    assert comment_res.get("ok") is True, f"send_comment_to_running_audit failed: {comment_res}"
     comp_res = ctl.complete_job(repo, sha2, "FIXED_ON_BRANCH", "claimed fix", bugs_count=1, fixes_committed=True)
     assert comp_res["verdict"] == "NEEDS_ATTENTION", f"Expected downgrade when 0 commits exist: {comp_res}"
     assert comp_res["fixes_committed"] is False
     assert comp_res["fix_branch"] is None
+    assert ctl.get_running_job(repo) is None
+    no_comment_res = ctl.send_comment_to_running_audit(repo_root=repo, comment="No active job")
+    assert no_comment_res.get("ok") is False
 
 print("GIT_FIX_SAFETY_OK")
       `,
@@ -1712,6 +1719,30 @@ print("STATE_AND_NS_OK")
     resolveApply({ ok: true, status: 200, json: async () => ({ ok: true, branch: 'main', message: 'Applied' }) });
     await Promise.all([p1, p2]);
     assert.equal(btn.disabled, false, 'Trigger button must be re-enabled after applyFix settles');
+
+    // Theme media-query change updates data-theme when no inline --background is present
+    let mqlChangeHandler = null;
+    const htmlEl = elements.get('html');
+    htmlEl.getAttribute = (k) => (k === 'data-theme' ? htmlEl._theme || '' : '');
+    htmlEl.setAttribute = (k, v) => { if (k === 'data-theme') htmlEl._theme = v; };
+    htmlEl.style.getPropertyValue = () => '';
+    const themeSandbox = {
+      ...sandbox,
+      window: null,
+      matchMedia: () => ({
+        matches: true,
+        addEventListener(ev, fn) { if (ev === 'change') mqlChangeHandler = fn; },
+      }),
+      getComputedStyle: () => ({ getPropertyValue: () => '#f8fafc' }),
+    };
+    themeSandbox.window = themeSandbox;
+    vm.createContext(themeSandbox);
+    vm.runInContext(appJsCode, themeSandbox);
+    assert.equal(htmlEl._theme, 'light');
+    mqlChangeHandler({ matches: false });
+    assert.equal(htmlEl._theme, 'dark', 'OS dark mode switch must update data-theme to dark');
+    mqlChangeHandler({ matches: true });
+    assert.equal(htmlEl._theme, 'light', 'OS light mode switch must update data-theme to light');
 
     elements.get('report-card').hidden = false;
     elements.get('ns-goal-edit-form').hidden = false;

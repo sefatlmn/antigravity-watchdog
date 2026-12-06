@@ -306,8 +306,13 @@ if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined' &
 if (window.matchMedia) {
   try {
     const mql = window.matchMedia('(prefers-color-scheme: light)');
-    mql.addEventListener('change', () => {
-      applyThemeFromPayload();
+    mql.addEventListener('change', (e) => {
+      const inlineBg = document.documentElement?.style?.getPropertyValue?.('--background')?.trim();
+      if (!inlineBg) {
+        applyThemeFromPayload({ themeType: e.matches ? 'light' : 'dark' });
+      } else {
+        applyThemeFromPayload();
+      }
     });
   } catch {}
 }

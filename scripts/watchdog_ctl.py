@@ -3994,8 +3994,6 @@ def queue_commit(
     full_sha = info["sha"]
     short_sha = info["short_sha"]
     msg_full = f"{info['subject']}\n{info.get('body', '')}"
-    if sha and not _is_safe_git_rev(sha):
-        return {"ok": False, "error": f"Invalid commit revision: {sha}"}
     reconcile_jobs(repo_root)
 
     if not force and any(tag in msg_full for tag in SKIP_TAGS):
@@ -4611,8 +4609,6 @@ def get_running_job(repo_root: Optional[Path] = None, exclude_job_id: str = "") 
     Find any in-progress (running or queued) audit job for the repository.
     Reconciles jobs first to ensure terminated/completed jobs aren't reported as running.
     """
-    if sha and not _is_safe_git_rev(sha):
-        return {"ok": False, "error": f"Invalid commit revision: {sha}"}
     reconcile_jobs(repo_root)
     with StateLock():
         st = load_state()
