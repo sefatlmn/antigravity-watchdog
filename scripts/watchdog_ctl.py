@@ -29,8 +29,25 @@ try:
 except ImportError:
     fcntl = None  # type: ignore
 
+def _resolve_app_data_dir() -> Path:
+    """Resolve Antigravity app data dir from standard env vars or default."""
+    for var in ("ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_SIDECAR_APP_DATA_DIR"):
+        raw = os.environ.get(var, "").strip()
+        if raw:
+            p = Path(raw).expanduser()
+            if var == "ANTIGRAVITY_APP_DATA_DIR" or p.is_absolute():
+                return p
+    exec_data_dir = os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR", "").strip()
+    if exec_data_dir:
+        cur = Path(exec_data_dir).expanduser()
+        for parent in [cur, *cur.parents]:
+            if parent.name == "sidecar_data" and parent.parent != parent:
+                return parent.parent
+    return HOME / ".gemini" / "antigravity"
+
+
 HOME = Path.home()
-APP_DATA_DIR = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR", str(HOME / ".gemini" / "antigravity")))
+APP_DATA_DIR = _resolve_app_data_dir()
 WATCHDOG_DIR = APP_DATA_DIR / "watchdog"
 STATE_FILE = WATCHDOG_DIR / "state.json"
 LOCK_FILE = WATCHDOG_DIR / "state.lock"
@@ -46,10 +63,73 @@ NEXT_STEPS_DIR_NAME = "next_steps"
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 SKILL_PATH = PLUGIN_DIR / "skills" / "watchdog-auditor" / "SKILL.md"
-AGENTAPI_DEFAULT = HOME / ".gemini" / "antigravity" / "bin" / "agentapi"
+AGENTAPI_DEFAULT = APP_DATA_DIR / "bin" / ("agentapi.exe" if sys.platform == "win32" else "agentapi")
 
 QUEUED_TIMEOUT = 600
 TODO_COMMENT_RE = re.compile(r'(?:^\s*(?://|#|/\*|\*|<!--)|(?<=\s)(?://|#)).*?\b(TODO|FIXME|BUG|HACK)\b')
+SENSITIVE_FILE_RE = re.compile(
+    r"(?:^|/)(?:\.env(?:\..+)?|.*(?:secret|credential|passwd|private[_-]?key).*|id_(?:rsa|ed25519|ecdsa).*|.*\.(?:pem|key|p12|pfx|keystore))$",
+    re.IGNORECASE,
+)
+LOCK_AND_DOC_RE = re.compile(
+    r"(?:^|/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb|Cargo\.lock|poetry\.lock|uv\.lock|composer\.lock|Gemfile\.lock|LICENSE(?:[.-].*)?|README(?:\..*)?)$|\.(?:md|markdown|txt|rst|adoc)$",
+    re.IGNORECASE,
+)
+FLAT_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+QUALIFIED_CONV_ID_RE = re.compile(
+    r"^v1/[A-Za-z0-9_-]{1,64}/[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}/[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+)
+
+
+def _is_safe_git_rev(rev: Any) -> bool:
+    """Reject empty, option-like, or control-character Git revision inputs."""
+    if not isinstance(rev, str):
+        return False
+    s = rev.strip()
+    if not s or s.startswith("-") or ".." in s or "@{/" in s:
+        return False
+    if any(ch in s for ch in ("\x00", "\n", "\r", "\t", " ")):
+        return False
+    return True
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Redact common API tokens, bearer headers, and inline secrets from text."""
+    if not text:
+        return ""
+    out = re.sub(
+        r"\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{30,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b",
+        "[REDACTED]",
+        str(text),
+    )
+    out = re.sub(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}", r"\1[REDACTED]", out, flags=re.IGNORECASE)
+    out = re.sub(
+        r"((?:api[_-]?key|secret|password|passwd|access[_-]?token|auth[_-]?token|csrf[_-]?token)\s*[:=]\s*['\"]?)[^\s'\",;]{8,}",
+        r"\1[REDACTED]",
+        out,
+        flags=re.IGNORECASE,
+    )
+    return out
+
+
+def _resolve_brain_conv_dir(conv_id: str) -> Optional[Path]:
+    """Validate and confine a conversation ID strictly under BRAIN_DIR."""
+    if not conv_id or not isinstance(conv_id, str):
+        return None
+    cid = conv_id.strip()
+    if not cid or "\\" in cid or ".." in cid or "\x00" in cid or cid.startswith("/"):
+        return None
+    if not (FLAT_CONV_ID_RE.match(cid) or QUALIFIED_CONV_ID_RE.match(cid)):
+        return None
+    try:
+        brain_root = BRAIN_DIR.resolve()
+        cand = (BRAIN_DIR / cid).resolve()
+        cand.relative_to(brain_root)
+        if cand == brain_root:
+            return None
+        return cand
+    except Exception:
+        return None
 
 
 def resolve_host(preferred_host: str = "") -> str:
@@ -187,10 +267,13 @@ class StateLock:
                     except FileExistsError:
                         try:
                             mtime = STATE_LOCK_DIR.stat().st_mtime
-                            if time.time() - mtime > 1.5:
-                                pid_file = STATE_LOCK_DIR / "pid"
+                            age = time.time() - mtime
+                            pid_file = STATE_LOCK_DIR / "pid"
+                            pid_exists = pid_file.exists()
+                            stale_limit = 1.5 if pid_exists else 5.0
+                            if age > stale_limit:
                                 is_alive = False
-                                if pid_file.exists():
+                                if pid_exists:
                                     try:
                                         pid_str = pid_file.read_text(encoding="utf-8").strip()
                                         if pid_str.isdigit():
@@ -266,17 +349,50 @@ def atomic_write_json(path: Path, data: Any, mode: Optional[int] = None) -> None
         raise
 
 
+def _sanitize_state(data: Dict[str, Any]) -> Dict[str, Any]:
+    base = default_state()
+    base.update(data)
+    base["auto_dispatch"] = bool(base.get("auto_dispatch", True))
+    base["skip_docs_only"] = bool(base.get("skip_docs_only", True))
+    if not isinstance(base.get("repos"), dict):
+        base["repos"] = {}
+    if not isinstance(base.get("jobs"), list):
+        base["jobs"] = []
+    else:
+        base["jobs"] = [j for j in base["jobs"] if isinstance(j, dict)]
+    if not isinstance(base.get("active_watchdog_conversations"), list):
+        base["active_watchdog_conversations"] = []
+    else:
+        base["active_watchdog_conversations"] = [str(c) for c in base["active_watchdog_conversations"] if c]
+    return base
+
+
 def load_state() -> Dict[str, Any]:
     ensure_dirs()
     if not STATE_FILE.exists():
         return default_state()
+    last_err: Optional[Exception] = None
+    for attempt in range(3):
+        try:
+            raw = STATE_FILE.read_text(encoding="utf-8")
+            if not raw.strip():
+                raise ValueError("Empty state.json")
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("state.json root is not a JSON object")
+            return _sanitize_state(data)
+        except Exception as exc:
+            last_err = exc
+            if attempt < 2:
+                time.sleep(0.015)
     try:
-        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        base = default_state()
-        base.update(data)
-        return base
+        corrupt_bak = WATCHDOG_DIR / f"state.json.corrupt.{int(time.time())}"
+        shutil.copy2(STATE_FILE, corrupt_bak)
     except Exception:
-        return default_state()
+        pass
+    if last_err is not None:
+        print(f"Warning: recovered from corrupted state.json ({last_err})", file=sys.stderr)
+    return default_state()
 
 
 def save_state(state: Dict[str, Any]) -> None:
@@ -294,6 +410,7 @@ def cache_ls_env() -> None:
         "ANTIGRAVITY_CSRF_TOKEN",
         "ANTIGRAVITY_AGENTAPI_EXE",
         "ANTIGRAVITY_APP_DATA_DIR",
+        "ANTIGRAVITY_SIDECAR_APP_DATA_DIR",
     ]
     found = {k: os.environ[k] for k in keys if os.environ.get(k)}
     if found.get("ANTIGRAVITY_LS_ADDRESS") and found.get("ANTIGRAVITY_CSRF_TOKEN"):
@@ -330,8 +447,12 @@ def run_git(repo_path: Path, args: List[str], timeout: int = 15) -> Tuple[int, s
 
 
 def get_commit_info(repo_root: Path, rev: str = "HEAD") -> Optional[Dict[str, Any]]:
+    if not _is_safe_git_rev(rev):
+        return None
+    rc_v, verified_rev, _ = run_git(repo_root, ["rev-parse", "--verify", f"{rev}^{{commit}}"])
+    target_rev = verified_rev.strip() if rc_v == 0 and verified_rev.strip() else rev
     fmt = "%H%n%h%n%ct%n%cr%n%an%n%T%n%s%n%B"
-    rc, out, _ = run_git(repo_root, ["log", "-1", f"--format={fmt}", rev])
+    rc, out, _ = run_git(repo_root, ["log", "-1", f"--format={fmt}", target_rev, "--"])
     if rc != 0 or not out:
         return None
     lines = out.split("\n")
@@ -507,6 +628,12 @@ def discover_git_roots(path_str: str) -> List[Path]:
         return []
     if p.is_file():
         p = p.parent
+    try:
+        home_resolved = HOME.resolve()
+        if p == home_resolved or p == Path(p.anchor):
+            return []
+    except Exception:
+        pass
     if "watchdog/worktrees" in str(p) or ".antigravity/worktrees" in str(p):
         return []
 
@@ -516,7 +643,12 @@ def discover_git_roots(path_str: str) -> List[Path]:
     rc, out, _ = run_git(p, ["rev-parse", "--show-toplevel"])
     if rc == 0 and out:
         root = Path(out).resolve()
-        if "watchdog/worktrees" not in str(root) and ".antigravity/worktrees" not in str(root):
+        try:
+            home_resolved = HOME.resolve()
+            is_home_or_root = (root == home_resolved or root == Path(root.anchor))
+        except Exception:
+            is_home_or_root = False
+        if not is_home_or_root and "watchdog/worktrees" not in str(root) and ".antigravity/worktrees" not in str(root):
             if root == p and _repo_head_score(root)[0] == 1:
                 return [root]
             candidates.append(root)
@@ -584,6 +716,22 @@ def is_same_repo_path(p1: Any, p2: Any) -> bool:
     return False
 
 
+def _resolve_agentapi_bin(env: Dict[str, str]) -> Optional[str]:
+    """Resolve the Antigravity agentapi binary across platforms and runtime contexts."""
+    exe_name = "agentapi.exe" if sys.platform == "win32" else "agentapi"
+    candidates = [
+        env.get("ANTIGRAVITY_AGENTAPI_EXE", "").strip(),
+        str(APP_DATA_DIR / "bin" / exe_name),
+        str(APP_DATA_DIR / "bin" / "agentapi"),
+        shutil.which("agentapi", path=env.get("PATH")) or "",
+        str(AGENTAPI_DEFAULT),
+    ]
+    for cand in candidates:
+        if cand and Path(cand).is_file():
+            return cand
+    return None
+
+
 def invoke_agentapi(
     subcmd_args: List[str],
     cwd: Optional[Path] = None,
@@ -591,14 +739,20 @@ def invoke_agentapi(
     log_file: Optional[Path] = None,
 ) -> Optional[subprocess.CompletedProcess]:
     """Invoke Antigravity's agentapi CLI uniformly with diagnostics logging."""
-    env = get_cached_ls_env()
-    agentapi_bin = env.get("ANTIGRAVITY_AGENTAPI_EXE") or str(AGENTAPI_DEFAULT)
-    if not Path(agentapi_bin).exists():
+    if os.environ.get("WATCHDOG_DISABLE_AGENTAPI", "").strip().lower() in ("1", "true", "yes"):
         return None
-    if "language_server" in Path(agentapi_bin).name:
-        cmd = [agentapi_bin, "agentapi"] + subcmd_args
+    env = get_cached_ls_env()
+    agentapi_bin = _resolve_agentapi_bin(env)
+    if not agentapi_bin:
+        return None
+    sanitized_args = [
+        re.sub(r"[\r\n\x00]+", " ", arg).strip() if arg.startswith("--title=") else arg
+        for arg in subcmd_args
+    ]
+    if "language_server" in Path(agentapi_bin).name.lower():
+        cmd = [agentapi_bin, "agentapi"] + sanitized_args
     else:
-        cmd = [agentapi_bin] + subcmd_args
+        cmd = [agentapi_bin] + sanitized_args
     target_log = log_file or (LOGS_DIR / "agentapi.log")
     effective_cwd = str(cwd) if cwd and Path(cwd).exists() else str(Path.cwd())
     try:
@@ -765,7 +919,8 @@ def get_project_conversations(repo_root: Path) -> List[Dict[str, Any]]:
     )
 
     try:
-        conn = sqlite3.connect(str(CONVERSATION_SUMMARIES_DB))
+        db_uri = f"{CONVERSATION_SUMMARIES_DB.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(db_uri, uri=True, timeout=3.0)
         try:
             cur = conn.cursor()
             cur.execute(
@@ -806,8 +961,9 @@ def get_project_conversations(repo_root: Path) -> List[Dict[str, Any]]:
 
             # 4. Deep fallback (bounded, blank workspace_uris only): inspect transcript header/cwd
             if not matches and not parsed_uris and transcript_scans < 25 and fallback4_re is not None:
-                t_file = BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl"
-                if t_file.exists():
+                conv_dir = _resolve_brain_conv_dir(cid)
+                t_file = (conv_dir / ".system_generated" / "logs" / "transcript.jsonl") if conv_dir else None
+                if t_file and t_file.exists():
                     transcript_scans += 1
                     try:
                         with open(t_file, "r", encoding="utf-8", errors="ignore") as tf:
@@ -849,59 +1005,71 @@ def get_conversation_user_requests(
     if transcript_path and Path(transcript_path).exists():
         t_file = Path(transcript_path)
     elif conv_id:
-        cand = BRAIN_DIR / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
-        if cand.exists():
-            t_file = cand
+        conv_dir = _resolve_brain_conv_dir(conv_id)
+        if conv_dir:
+            cand = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
+            if cand.exists():
+                t_file = cand
 
     if not t_file or not t_file.exists():
         return []
     requests: List[str] = []
     try:
-        with open(t_file, "r", encoding="utf-8", errors="ignore") as fp:
-            for line in fp:
-                if not line.strip():
+        file_size = t_file.stat().st_size
+        if file_size > 2_000_000:
+            with open(t_file, "rb") as fp:
+                head_chunk = fp.read(131072)
+                fp.seek(max(0, file_size - 1_048_576), 0)
+                tail_chunk = fp.read()
+            lines_iter = (head_chunk.decode("utf-8", errors="ignore") + "\n" + tail_chunk.decode("utf-8", errors="ignore")).splitlines()
+        else:
+            lines_iter = t_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+        for line in lines_iter:
+            if not line.strip():
+                continue
+            try:
+                step = json.loads(line)
+                step_type = str(step.get("type", "")).upper()
+                if step_type in ("PLANNER_RESPONSE", "MODEL", "GENERIC", "TOOL_RESPONSE"):
                     continue
-                try:
-                    step = json.loads(line)
-                    step_type = str(step.get("type", "")).upper()
-                    if step_type in ("PLANNER_RESPONSE", "MODEL", "GENERIC", "TOOL_RESPONSE"):
-                        continue
-                    req_text = ""
-                    content = str(step.get("content", ""))
-                    if step_type in ("USER_INPUT", "USER"):
-                        m = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", content, re.DOTALL)
-                        if m:
-                            req_text = m.group(1).strip()
-                        else:
-                            cleaned = re.sub(
-                                r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>.*?</\1>",
-                                "",
-                                content,
-                                flags=re.DOTALL,
-                            )
-                            req_text = cleaned.strip()
-                    elif step_type == "SYSTEM_MESSAGE" and ("<original_task>" in content or "content=Task:" in content):
-                        m = re.search(r"<original_task>(.*?)</original_task>", content, re.DOTALL)
-                        if not m:
-                            m = re.search(
-                                r"content=(?:<original_task>\s*)?(Task:\s*.*?)(?:\n\n|</original_task>|$)",
-                                content,
-                                re.DOTALL,
-                            )
-                        if m:
-                            req_text = m.group(1).strip()
-                            req_text = re.sub(r"</?[A-Za-z0-9_]+>.*$", "", req_text, flags=re.DOTALL).strip()
-                    if (
-                        req_text
-                        and not req_text.startswith("Comments on artifact URI:")
-                        and not req_text.startswith("[WATCHDOG")
-                        and not req_text.startswith("[NEXT-STEPS")
-                        and not req_text.startswith("[Notice]")
-                        and req_text not in requests
-                    ):
-                        requests.append(req_text)
-                except Exception:
-                    pass
+                req_text = ""
+                content = str(step.get("content", ""))
+                if step_type in ("USER_INPUT", "USER"):
+                    m = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", content, re.DOTALL)
+                    if m:
+                        req_text = m.group(1).strip()
+                    else:
+                        cleaned = re.sub(
+                            r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>.*?</\1>",
+                            "",
+                            content,
+                            flags=re.DOTALL,
+                        )
+                        req_text = cleaned.strip()
+                elif step_type == "SYSTEM_MESSAGE" and ("<original_task>" in content or "content=Task:" in content):
+                    m = re.search(r"<original_task>(.*?)</original_task>", content, re.DOTALL)
+                    if not m:
+                        m = re.search(
+                            r"content=(?:<original_task>\s*)?(Task:\s*.*?)(?:\n\n|</original_task>|$)",
+                            content,
+                            re.DOTALL,
+                        )
+                    if m:
+                        req_text = m.group(1).strip()
+                        req_text = re.sub(r"</?[A-Za-z0-9_]+>.*$", "", req_text, flags=re.DOTALL).strip()
+                if req_text:
+                    req_text = redact_sensitive_text(req_text)[:600].strip()
+                if (
+                    req_text
+                    and not req_text.startswith("Comments on artifact URI:")
+                    and not req_text.startswith("[WATCHDOG")
+                    and not req_text.startswith("[NEXT-STEPS")
+                    and not req_text.startswith("[Notice]")
+                    and req_text not in requests
+                ):
+                    requests.append(req_text)
+            except Exception:
+                pass
     except Exception:
         pass
     return requests[-limit:]
@@ -944,8 +1112,8 @@ def deep_analyze_conversations(repo_root: Path, convs: List[Dict[str, Any]]) -> 
                     intel["recent_complaints"].append(cleaned[:120])
 
         # 2. Inspect brain directory artifacts for pending / completed tasks
-        brain_path = BRAIN_DIR / cid
-        if brain_path.exists():
+        brain_path = _resolve_brain_conv_dir(cid)
+        if brain_path and brain_path.exists():
             for art_name in ("implementation_plan.md", "walkthrough.md", "task.md"):
                 art_file = brain_path / art_name
                 if art_file.exists():
@@ -1030,7 +1198,8 @@ def discover_project_handoff_and_specs(repo_root: Path) -> Dict[str, Any]:
         cand_path = repo_root / rel_cand
         if cand_path.exists() and cand_path.is_file():
             try:
-                content = cand_path.read_text(encoding="utf-8", errors="ignore").strip()
+                with open(cand_path, "r", encoding="utf-8", errors="ignore") as fp:
+                    content = fp.read(262144).strip()
                 if not content or len(content) < 40:
                     continue
 
@@ -1249,7 +1418,8 @@ def parse_full_readme(repo_root: Path) -> Dict[str, Any]:
         return result
 
     try:
-        content = readme_path.read_text(encoding="utf-8", errors="ignore").strip()
+        with open(readme_path, "r", encoding="utf-8", errors="ignore") as fp:
+            content = fp.read(262144).strip()
         result["found"] = True
         lines = content.splitlines()
 
@@ -1334,10 +1504,12 @@ def deep_analyze_codebase(repo_root: Path, head_sha: str = "HEAD") -> Dict[str, 
                 rel_str = rel_p.as_posix()
                 parts = rel_p.parts
 
-                # Skip ignored directories
+                # Skip ignored or sensitive files
                 if any(part in SKIP_SCAN_DIRS or part.startswith(".") for part in parts[:-1]):
                     continue
                 if ".antigravity" in parts or "worktrees" in parts:
+                    continue
+                if SENSITIVE_FILE_RE.search(rel_str):
                     continue
 
                 ext = p.suffix.lower()
@@ -1379,7 +1551,7 @@ def deep_analyze_codebase(repo_root: Path, head_sha: str = "HEAD") -> Dict[str, 
                                     codebase["todos"].append({
                                         "file": rel_str,
                                         "line": i,
-                                        "text": stripped,
+                                        "text": redact_sensitive_text(stripped),
                                     })
                                     if len(codebase["todos"]) >= 30:
                                         break
@@ -1416,7 +1588,7 @@ def deep_analyze_codebase(repo_root: Path, head_sha: str = "HEAD") -> Dict[str, 
             if len(parts) >= 2:
                 status_code = parts[0].strip()
                 file_rel = parts[-1].strip()
-                if status_code != "D" and (repo_root / file_rel).is_file():
+                if status_code != "D" and not SENSITIVE_FILE_RE.search(file_rel) and (repo_root / file_rel).is_file():
                     codebase["changed_files_head"].append({"status": status_code, "path": file_rel})
 
     # 4. Dirty working tree files
@@ -1433,7 +1605,7 @@ def deep_analyze_codebase(repo_root: Path, head_sha: str = "HEAD") -> Dict[str, 
                 if " -> " in file_rel:
                     file_rel = file_rel.split(" -> ")[-1].strip()
                 file_rel = file_rel.strip('"')
-                if "D" not in status_code and (repo_root / file_rel).is_file():
+                if "D" not in status_code and not SENSITIVE_FILE_RE.search(file_rel) and (repo_root / file_rel).is_file():
                     codebase["dirty_files"].append({"status": status_code, "path": file_rel})
 
     return codebase
@@ -1832,21 +2004,36 @@ def synthesize_next_steps(repo_root: Path, force: bool = False) -> Dict[str, Any
     goal_text = goal_data.get("goal") or f"Develop and maintain {repo_root.name}"
 
     def sanitize_target_files(files: List[str]) -> List[str]:
-        existing = [f for f in files if (repo_root / f).is_file()]
+        existing = [
+            f for f in files
+            if not SENSITIVE_FILE_RE.search(f) and not LOCK_AND_DOC_RE.search(f) and (repo_root / f).is_file()
+        ]
         if existing:
             return existing
-        for pool in (codebase["entry_points"], codebase["logic_files"], codebase["all_source_files"]):
-            pool_existing = [f for f in pool if (repo_root / f).is_file()]
+        for pool in (codebase["entry_points"], codebase["logic_files"], codebase["ui_files"], codebase["all_source_files"]):
+            pool_existing = [
+                f for f in pool
+                if not SENSITIVE_FILE_RE.search(f) and not LOCK_AND_DOC_RE.search(f) and (repo_root / f).is_file()
+            ]
             if pool_existing:
                 return pool_existing[:3]
-        return []
+        fallback_existing = [f for f in files if not SENSITIVE_FILE_RE.search(f) and (repo_root / f).is_file()]
+        return fallback_existing[:3]
 
-    # Determine core affected files from recent changes or key entry points
-    recent_changed_paths = [f["path"] for f in codebase["changed_files_head"] if (repo_root / f["path"]).is_file()]
+    # Determine core affected files from recent changes or key entry points (skip lockfiles/docs/secrets)
+    recent_changed_paths = [
+        f["path"] for f in codebase["changed_files_head"]
+        if not SENSITIVE_FILE_RE.search(f["path"]) and not LOCK_AND_DOC_RE.search(f["path"]) and (repo_root / f["path"]).is_file()
+    ]
     if not recent_changed_paths:
-        recent_changed_paths = [f["path"] for f in codebase["dirty_files"] if (repo_root / f["path"]).is_file()]
+        recent_changed_paths = [
+            f["path"] for f in codebase["dirty_files"]
+            if not SENSITIVE_FILE_RE.search(f["path"]) and not LOCK_AND_DOC_RE.search(f["path"]) and (repo_root / f["path"]).is_file()
+        ]
     if not recent_changed_paths:
-        recent_changed_paths = sanitize_target_files(codebase["entry_points"][:3] or codebase["logic_files"][:3] or codebase["all_source_files"][:3])
+        recent_changed_paths = sanitize_target_files(
+            codebase["entry_points"][:3] or codebase["logic_files"][:3] or codebase["ui_files"][:3] or codebase["all_source_files"][:3]
+        )
 
     latest_user_directive = chat_intel.get("latest_directive", "")
     pending_tasks = handoff.get("uncompleted_tasks", []) or handoff.get("next_steps_items", []) or chat_intel.get("pending_tasks", []) or readme.get("roadmap_items", [])
@@ -2060,7 +2247,7 @@ def synthesize_next_steps(repo_root: Path, force: bool = False) -> Dict[str, Any
 
     # Testing / DX
     if not any(p["category"] == "testing" for p in proposals_meta):
-        target_files = sanitize_target_files(codebase["test_files"][:2] or [f"tests/test_{Path(f).stem}.py" if f.endswith(".py") else f"{f}.test.ts" for f in recent_changed_paths[:2]])
+        target_files = sanitize_target_files(codebase["test_files"][:2] or recent_changed_paths[:2])
         additional_candidates.append({
             "category": "testing",
             "badge": "Testing",
@@ -2077,6 +2264,49 @@ def synthesize_next_steps(repo_root: Path, force: bool = False) -> Dict[str, Any
             "affectedFiles": target_files,
             "slug": "automated-testing-suite",
         })
+
+    # Security / Input Validation
+    if not any(p["category"] == "security" for p in proposals_meta):
+        target_files = sanitize_target_files(recent_changed_paths[:3] or codebase["logic_files"][:3])
+        additional_candidates.append({
+            "category": "security",
+            "badge": "Security",
+            "difficulty": "Low",
+            "estimatedTime": "20m",
+            "title": "Strengthen Input Validation & Boundary Guards",
+            "subtitle": "Harden path, parameter, and subprocess boundary checks",
+            "summary": f"Audit external entry points and I/O helpers in {', '.join(target_files[:2]) or repo_root.name} to enforce explicit type, path, and error-handling guards.",
+            "goals": [
+                "Validate external inputs and reject malformed or out-of-bounds paths early",
+                "Ensure subprocess calls avoid shell interpolation and propagate structured errors",
+                f"Verify boundary cases with '{test_cmd}'",
+            ],
+            "affectedFiles": target_files,
+            "slug": "input-validation-guards",
+        })
+
+    # Architecture / Error Boundaries
+    if not any(p["category"] == "robustness" for p in proposals_meta):
+        target_files = sanitize_target_files(codebase["logic_files"][:3] or recent_changed_paths[:3])
+        additional_candidates.append({
+            "category": "robustness",
+            "badge": "Architecture",
+            "difficulty": "Medium",
+            "estimatedTime": "25m",
+            "title": "Decouple Core Modules & Error Recovery Paths",
+            "subtitle": "Isolate side-effect boundaries and improve failure resilience",
+            "summary": f"Refactor shared helpers in {', '.join(target_files[:2]) or repo_root.name} for cleaner separation of concerns, predictable state recovery, and concise unit testability.",
+            "goals": [
+                "Extract pure state-transition helpers from I/O and subprocess orchestration",
+                "Add graceful fallback handling for transient file or network errors",
+                f"Validate stability with '{test_cmd}'",
+            ],
+            "affectedFiles": target_files,
+            "slug": "modular-error-recovery",
+        })
+
+    def _mermaid_safe(val: str) -> str:
+        return re.sub(r"[\[\]\n\r]+", " ", str(val or "")).replace('"', "'").strip()
 
     # Fill remaining proposals up to 4
     for candidate in additional_candidates:
@@ -2097,6 +2327,9 @@ def synthesize_next_steps(repo_root: Path, force: bool = False) -> Dict[str, Any
 
         file_links_md = "\n".join([f"- [{f}](file://{str((repo_root / f).resolve())}): Core modifications" for f in meta["affectedFiles"]])
         goals_md = "\n".join([f"- [ ] {g}" for g in meta["goals"]])
+        m_title = _mermaid_safe(meta["title"])
+        m_files = _mermaid_safe(", ".join(meta["affectedFiles"][:2]) or "Target Files")
+        m_cmd = _mermaid_safe(test_cmd)
 
         plan_content = f"""# Implementation Plan: {meta['title']}
 
@@ -2116,9 +2349,9 @@ def synthesize_next_steps(repo_root: Path, force: bool = False) -> Dict[str, Any
 
 ```mermaid
 flowchart TD
-    Current["Current State: {short_sha}"] --> Plan["{meta['title']}"]
-    Plan --> Changes["Implement Changes in {', '.join(meta['affectedFiles'][:2]) or 'Target Files'}"]
-    Changes --> Verify["Automated Verification ({test_cmd})"]
+    Current["Current State: {_mermaid_safe(short_sha)}"] --> Plan["{m_title}"]
+    Plan --> Changes["Implement Changes in {m_files}"]
+    Changes --> Verify["Automated Verification ({m_cmd})"]
     Verify --> Complete["Verified & Completed"]
 ```
 
@@ -2255,7 +2488,9 @@ def is_conversation_active(conv_id: str, max_age_seconds: int = 900) -> bool:
     if conv_id == "foreground-agent":
         return True
 
-    conv_dir = BRAIN_DIR / conv_id
+    conv_dir = _resolve_brain_conv_dir(conv_id)
+    if conv_dir is None:
+        return False
     t_file = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
     if not t_file.exists():
         if conv_dir.exists():
@@ -2263,7 +2498,7 @@ def is_conversation_active(conv_id: str, max_age_seconds: int = 900) -> bool:
                 if (datetime.datetime.now().timestamp() - conv_dir.stat().st_mtime) < 60:
                     return True
             except Exception:
-                pass
+                return False
         return False
 
     try:
@@ -2306,8 +2541,10 @@ def is_conversation_active(conv_id: str, max_age_seconds: int = 900) -> bool:
             return True
 
         return True
+    except OSError:
+        return False
     except Exception:
-        return True
+        return False
 
 
 def complete_synthesis(repo_root: Path) -> Dict[str, Any]:
@@ -2360,10 +2597,11 @@ def cancel_synthesis(repo_root: Path) -> Dict[str, Any]:
     notified_chat = False
     if conv_id:
         remove_active_conversation(conv_id)
-        msg = "[CANCEL-SYNTHESIS] Next steps refresh was cancelled by user. Stop synthesis immediately."
-        proc = invoke_agentapi(["send-message", conv_id, msg], cwd=repo_root, timeout=8)
-        if proc is not None and proc.returncode == 0:
-            notified_chat = True
+        if conv_id != "foreground-agent":
+            msg = "[CANCEL-SYNTHESIS] Next steps refresh was cancelled by user. Stop synthesis immediately."
+            proc = invoke_agentapi(["send-message", conv_id, msg], cwd=repo_root, timeout=8)
+            if proc is not None and proc.returncode == 0:
+                notified_chat = True
 
     proposals = []
     goal_data = load_goal(repo_root)
@@ -2387,6 +2625,33 @@ def cancel_synthesis(repo_root: Path) -> Dict[str, Any]:
     }
 
 
+def _normalize_proposals_list(raw_proposals: Any, repo_root: Path) -> List[Dict[str, Any]]:
+    """Validate and normalize Next Steps proposal objects loaded from disk."""
+    if not isinstance(raw_proposals, list):
+        return []
+    normalized: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw_proposals, 1):
+        if not isinstance(item, dict):
+            continue
+        title = re.sub(r"[\U00010000-\U0010ffff]", "", str(item.get("title") or "")).strip()
+        if not title:
+            continue
+        pid = str(item.get("id") or f"prop-{idx}").strip()
+        entry = dict(item)
+        entry["id"] = pid
+        entry["title"] = title
+        entry["badge"] = re.sub(r"[\U00010000-\U0010ffff]", "", str(item.get("badge") or item.get("category") or "Feature")).strip() or "Feature"
+        entry["difficulty"] = str(item.get("difficulty") or "Medium").strip() or "Medium"
+        raw_goals = item.get("goals") if isinstance(item.get("goals"), list) else []
+        entry["goals"] = [re.sub(r"[\U00010000-\U0010ffff]", "", str(g)).strip() for g in raw_goals if str(g).strip()]
+        raw_files = item.get("affectedFiles") if isinstance(item.get("affectedFiles"), list) else []
+        entry["affectedFiles"] = [str(f).strip() for f in raw_files if str(f).strip() and not SENSITIVE_FILE_RE.search(str(f))]
+        normalized.append(entry)
+        if len(normalized) >= 4:
+            break
+    return normalized
+
+
 def check_synthesis_status(repo_root: Path) -> Dict[str, Any]:
     """
     Check if a background synthesizer agent is currently running or completed.
@@ -2398,6 +2663,7 @@ def check_synthesis_status(repo_root: Path) -> Dict[str, Any]:
     is_synthesizing = False
     status_val = "ready"
     s_data: Dict[str, Any] = {}
+    proposals_parse_error = ""
     if state_file.exists():
         try:
             s_data = json.loads(state_file.read_text(encoding="utf-8"))
@@ -2418,13 +2684,19 @@ def check_synthesis_status(repo_root: Path) -> Dict[str, Any]:
                 if proposals_file.exists():
                     try:
                         p_mtime = proposals_file.stat().st_mtime
-                        if started_ts == 0.0 or p_mtime >= (started_ts - 2.0):
+                        baseline_mtime = s_data.get("baselineProposalsMtime")
+                        is_newer = (
+                            p_mtime > float(baseline_mtime)
+                            if isinstance(baseline_mtime, (int, float))
+                            else (started_ts == 0.0 or p_mtime >= started_ts)
+                        )
+                        if is_newer:
                             p_data = json.loads(proposals_file.read_text(encoding="utf-8"))
-                            p_list = p_data.get("proposals", [])
-                            if isinstance(p_list, list) and len(p_list) > 0:
+                            p_list = _normalize_proposals_list(p_data.get("proposals", []), repo_root)
+                            if len(p_list) > 0:
                                 proposals_fresh = True
-                    except Exception:
-                        pass
+                    except Exception as p_exc:
+                        proposals_parse_error = str(p_exc)
 
                 if proposals_fresh:
                     complete_synthesis(repo_root)
@@ -2450,14 +2722,22 @@ def check_synthesis_status(repo_root: Path) -> Dict[str, Any]:
                                 status_val = "synthesizing"
                             else:
                                 s_data["status"] = "failed"
-                                s_data["error"] = "Synthesis agent terminated without generating proposals."
+                                s_data["error"] = (
+                                    "Synthesizer produced malformed proposals.json."
+                                    if proposals_parse_error
+                                    else "Synthesis agent terminated without generating proposals."
+                                )
                                 atomic_write_json(state_file, s_data)
                                 status_val = "failed"
                                 is_synthesizing = False
                     else:
                         if elapsed > 60:
                             s_data["status"] = "failed"
-                            s_data["error"] = "Synthesis process did not record a conversation ID."
+                            s_data["error"] = (
+                                "Synthesizer produced malformed proposals.json."
+                                if proposals_parse_error
+                                else "Synthesis process did not record a conversation ID."
+                            )
                             try:
                                 atomic_write_json(state_file, s_data)
                             except Exception:
@@ -2480,7 +2760,7 @@ def check_synthesis_status(repo_root: Path) -> Dict[str, Any]:
     if proposals_file.exists():
         try:
             p_data = json.loads(proposals_file.read_text(encoding="utf-8"))
-            proposals = p_data.get("proposals", [])
+            proposals = _normalize_proposals_list(p_data.get("proposals", []), repo_root)
             if p_data.get("goal"):
                 goal_data = p_data["goal"]
             conversations_count = int((p_data.get("intelligence") or {}).get("conversationsAnalyzed", 0))
@@ -2508,6 +2788,24 @@ def dispatch_synthesis_agent(repo_root: Path) -> Dict[str, Any]:
     ns_dir.mkdir(parents=True, exist_ok=True)
     state_file = ns_dir / "synthesis_state.json"
 
+    with StateLock():
+        current_synth = check_synthesis_status(repo_root)
+        if current_synth.get("synthesizing"):
+            existing_state: Dict[str, Any] = {}
+            try:
+                if state_file.exists():
+                    existing_state = json.loads(state_file.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+            return {
+                "ok": True,
+                "status": "synthesizing",
+                "alreadyRunning": True,
+                "dispatched": True,
+                "conversationId": current_synth.get("conversationId"),
+                "startedAt": existing_state.get("startedAt", ""),
+            }
+
     youngest, recent = get_youngest_commit(repo_root, limit=15)
     if not youngest:
         return {"ok": False, "error": "No commits found in repository."}
@@ -2524,14 +2822,27 @@ def dispatch_synthesis_agent(repo_root: Path) -> Dict[str, Any]:
     goal_data = load_goal(repo_root)
     goal_text = goal_data.get("goal") or f"Develop and maintain {repo_root.name}"
 
-    # Mark state as synthesizing
-    state_data = {
-        "status": "synthesizing",
-        "startedAt": now_iso(),
-        "commitSha": head_sha,
-        "shortSha": short_sha,
-    }
-    atomic_write_json(state_file, state_data)
+    # Mark state as synthesizing under lock so concurrent callers serialize cleanly
+    with StateLock():
+        recheck = check_synthesis_status(repo_root)
+        if recheck.get("synthesizing"):
+            return {
+                "ok": True,
+                "status": "synthesizing",
+                "alreadyRunning": True,
+                "dispatched": True,
+                "conversationId": recheck.get("conversationId"),
+            }
+        proposals_file = ns_dir / "proposals.json"
+        baseline_mtime = proposals_file.stat().st_mtime if proposals_file.exists() else 0.0
+        state_data = {
+            "status": "synthesizing",
+            "startedAt": now_iso(),
+            "baselineProposalsMtime": baseline_mtime,
+            "commitSha": head_sha,
+            "shortSha": short_sha,
+        }
+        atomic_write_json(state_file, state_data)
 
     # Format completed commits (anti-repetition mandate!)
     commits_lines = []
@@ -2540,10 +2851,10 @@ def dispatch_synthesis_agent(repo_root: Path) -> Dict[str, Any]:
         commits_lines.append(f"- Commit {c['short_sha']} ({c_date}): {c['subject']}")
     formatted_commits = "\n".join(commits_lines) if commits_lines else f"- {short_sha}: {subject}"
 
-    # Format recent user requests
+    # Format recent user requests (bounded & redacted)
     requests_lines = []
     for r in chat_intel.get("all_requests", [])[:8]:
-        requests_lines.append(f"- User request: {r}")
+        requests_lines.append(f"- User request: {redact_sensitive_text(r)[:280]}")
     formatted_requests = "\n".join(requests_lines) if requests_lines else "None recorded."
 
     test_cmd = manifest.get("test_command") or ("pytest" if "Python" in codebase["languages"] else ("npm test" if manifest.get("manifest_type") == "npm" else "python3 -m py_compile scripts/watchdog_ctl.py"))
@@ -2854,8 +3165,9 @@ def reconcile_executions(repo_root: Path) -> Dict[str, Any]:
 
         if conv_id and conv_id != "foreground-agent":
             if not is_conversation_active(conv_id, max_age_seconds=900):
-                t_file = BRAIN_DIR / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
-                parsed = read_last_transcript_step(t_file) if t_file.exists() else None
+                conv_dir = _resolve_brain_conv_dir(conv_id)
+                t_file = (conv_dir / ".system_generated" / "logs" / "transcript.jsonl") if conv_dir else None
+                parsed = read_last_transcript_step(t_file) if (t_file and t_file.exists()) else None
                 if parsed is not None:
                     step_status = parsed.get("status")
                     step_type = parsed.get("type")
@@ -2879,7 +3191,7 @@ def reconcile_executions(repo_root: Path) -> Dict[str, Any]:
                     item["completedAt"] = now_iso()
                     item["summary"] = (
                         "Execution was interrupted before completion. Click Continue Execution to resume."
-                        if t_file.exists()
+                        if (t_file and t_file.exists())
                         else "Agent process exited before committing changes. Click Continue Execution to resume."
                     )
                     modified = True
@@ -3016,7 +3328,7 @@ def inspect_repo_details(repo_root: Path) -> Optional[Dict[str, Any]]:
     if proposals_file.exists():
         try:
             p_data = json.loads(proposals_file.read_text(encoding="utf-8"))
-            proposals = p_data.get("proposals", [])
+            proposals = _normalize_proposals_list(p_data.get("proposals", []), repo_root)
             conversations_count = int((p_data.get("intelligence") or {}).get("conversationsAnalyzed", 0))
         except Exception:
             pass
@@ -3088,7 +3400,13 @@ def sync_git_history(workspace_paths: List[str]) -> Dict[str, Any]:
                     for res in pdata.get("projectResources", {}).get("resources", []):
                         raw_uri = res.get("folderUri") or (res.get("gitFolder") or {}).get("folderUri")
                         cp = clean_repo_path(raw_uri)
-                        if cp and cp.exists() and str(cp) not in effective_ws_paths:
+                        if (
+                            cp
+                            and cp.exists()
+                            and cp != HOME.resolve()
+                            and cp != Path(cp.anchor)
+                            and str(cp) not in effective_ws_paths
+                        ):
                             effective_ws_paths.append(str(cp))
                 except Exception:
                     pass
@@ -3201,10 +3519,14 @@ def sync_git_history(workspace_paths: List[str]) -> Dict[str, Any]:
                 if rc_fb != 0:
                     applied_fix_job_ids.add(j.get("id"))
                     continue
-                rc_d, diff_out, _ = run_git(jr_path, ["diff", f"HEAD..{fb}"])
-                if rc_d == 0 and not diff_out.strip():
+                base_sha_for_job = str(j.get("sha") or "")
+                if not base_sha_for_job and fb.startswith("fix/watchdog-"):
+                    base_sha_for_job = fb[len("fix/watchdog-"):]
+                if base_sha_for_job and _is_fix_branch_applied(jr_path, base_sha_for_job, fb):
                     applied_fix_job_ids.add(j.get("id"))
-                    delete_fix_branches.append((jr_path, fb))
+                    _, cur_branch, _ = run_git(jr_path, ["rev-parse", "--abbrev-ref", "HEAD"])
+                    if cur_branch.strip() != fb:
+                        delete_fix_branches.append((jr_path, fb))
     for jr_path, fb in delete_fix_branches:
         run_git(jr_path, ["branch", "-D", fb])
 
@@ -3264,25 +3586,28 @@ DOC_FILENAMES = {
 
 
 def resolve_base_sha(repo_root: Path, sha: str, base_sha: str = "") -> str:
-    if base_sha:
+    if base_sha and _is_safe_git_rev(base_sha):
         rc, out, _ = run_git(repo_root, ["rev-parse", "--verify", f"{base_sha}^{{commit}}"])
         if rc == 0 and out:
             return out.strip()
-    rc_p, parent_out, _ = run_git(repo_root, ["rev-parse", "--verify", f"{sha}~1"])
-    if rc_p == 0 and parent_out:
-        return parent_out.strip()
+    if _is_safe_git_rev(sha):
+        rc_p, parent_out, _ = run_git(repo_root, ["rev-parse", "--verify", f"{sha}~1"])
+        if rc_p == 0 and parent_out:
+            return parent_out.strip()
     return EMPTY_TREE_HASH
 
 
 def is_docs_only_commit(repo_root: Path, sha: str, base_sha: str = "") -> bool:
-    rc_log, subject, _ = run_git(repo_root, ["log", "-1", "--format=%s", sha])
+    if not _is_safe_git_rev(sha) or (base_sha and not _is_safe_git_rev(base_sha)):
+        return False
+    rc_log, subject, _ = run_git(repo_root, ["log", "-1", "--format=%s", sha, "--"])
     subject = subject.lower().strip()
     is_docs_conventional = bool(re.match(r"^docs?(\([^)]+\))?:", subject))
 
     if base_sha:
-        rc, out, _ = run_git(repo_root, ["diff", "--name-only", base_sha, sha])
+        rc, out, _ = run_git(repo_root, ["diff", "--name-only", base_sha, sha, "--"])
     else:
-        rc, out, _ = run_git(repo_root, ["show", "--pretty=", "--name-only", sha])
+        rc, out, _ = run_git(repo_root, ["show", "--pretty=", "--name-only", sha, "--"])
     if rc != 0 or not out:
         return False
     files = [f.strip() for f in out.splitlines() if f.strip()]
@@ -3322,11 +3647,56 @@ def repo_slug(repo_root: Path) -> str:
     return f"{safe_name}-{short_hash}"
 
 
+def _is_fix_branch_applied(repo_root: Path, full_sha: str, fix_branch: str) -> bool:
+    """
+    Determine whether all fix commits on `fix_branch` (ahead of `full_sha`)
+    are already present in current `HEAD`.
+    """
+    if not _is_safe_git_rev(full_sha) or not _is_safe_git_rev(fix_branch):
+        return False
+    rc_fb, _, _ = run_git(repo_root, ["rev-parse", "--verify", f"refs/heads/{fix_branch}"])
+    if rc_fb != 0:
+        return False
+    rc_anc, _, _ = run_git(repo_root, ["merge-base", "--is-ancestor", full_sha, fix_branch])
+    if rc_anc != 0:
+        return False
+    rc_cnt, cnt_out, _ = run_git(repo_root, ["rev-list", "--count", f"{full_sha}..{fix_branch}"])
+    if rc_cnt != 0 or not cnt_out.isdigit() or int(cnt_out) <= 0:
+        return False
+
+    _, current_branch, _ = run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    if current_branch.strip() == fix_branch:
+        return False
+
+    # Merged directly into HEAD
+    rc_merged, _, _ = run_git(repo_root, ["merge-base", "--is-ancestor", fix_branch, "HEAD"])
+    if rc_merged == 0:
+        return True
+
+    # Cherry-picked into HEAD (even if later unrelated commits moved HEAD forward)
+    rc_ch, ch_out, _ = run_git(repo_root, ["cherry", "HEAD", fix_branch, full_sha])
+    if rc_ch == 0 and ch_out.strip():
+        lines = [line.strip() for line in ch_out.splitlines() if line.strip()]
+        if lines and all(not line.startswith("+") for line in lines):
+            return True
+
+    # Tree equivalence fallback when full_sha is already an ancestor of HEAD
+    rc_base_in_head, _, _ = run_git(repo_root, ["merge-base", "--is-ancestor", full_sha, "HEAD"])
+    if rc_base_in_head == 0:
+        rc_d, diff_out, _ = run_git(repo_root, ["diff", f"HEAD..{fix_branch}"])
+        if rc_d == 0 and not diff_out.strip():
+            return True
+
+    return False
+
+
 def prune_stale_worktrees(max_age_hours: float = 48.0) -> Dict[str, Any]:
     """
     Remove abandoned worktrees in WORKTREES_DIR that are older than max_age_hours
     and not tied to an actively running job or an unapplied fix branch.
     """
+    if not isinstance(max_age_hours, (int, float)) or max_age_hours != max_age_hours or max_age_hours < 0:
+        max_age_hours = 48.0
     ensure_dirs()
     state = load_state()
     protected_paths = set()
@@ -3344,10 +3714,23 @@ def prune_stale_worktrees(max_age_hours: float = 48.0) -> Dict[str, Any]:
 
     removed: List[str] = []
     if WORKTREES_DIR.exists():
+        wt_root = WORKTREES_DIR.resolve()
         for entry in WORKTREES_DIR.iterdir():
+            if entry.is_symlink():
+                try:
+                    entry.unlink()
+                    removed.append(entry.name)
+                except Exception:
+                    pass
+                continue
             if not entry.is_dir():
                 continue
-            resolved_str = str(entry.resolve())
+            try:
+                resolved_entry = entry.resolve()
+                resolved_entry.relative_to(wt_root)
+            except Exception:
+                continue
+            resolved_str = str(resolved_entry)
             if resolved_str in protected_paths:
                 continue
             try:
@@ -3385,13 +3768,17 @@ def ensure_git_exclude(repo_root: Path) -> None:
         pass
 
 
-def prepare_worktree(repo_root: Path, sha: str) -> Tuple[Path, str, Path]:
+def prepare_worktree(repo_root: Path, sha: str, reset: bool = True) -> Tuple[Path, str, Path]:
     """
     Create or reset an isolated Git worktree for `sha` on branch `fix/watchdog-<short_sha>`.
+    When `reset=False` and an existing worktree already descends from `sha`, preserves
+    in-progress fix commits on `fix_branch`.
     Returns (worktree_path, fix_branch, report_path).
     """
     ensure_dirs()
     ensure_git_exclude(repo_root)
+    if sha not in ("HEAD", "YOUNGEST", "") and not _is_safe_git_rev(sha):
+        raise RuntimeError(f"Invalid commit revision: {sha}")
     if sha in ("HEAD", "YOUNGEST", ""):
         info, _ = get_youngest_commit(repo_root, limit=3)
     else:
@@ -3416,11 +3803,19 @@ def prepare_worktree(repo_root: Path, sha: str) -> Tuple[Path, str, Path]:
         if rc != 0:
             shutil.rmtree(worktree_path, ignore_errors=True)
             run_git(repo_root, ["worktree", "prune"])
-        else:
+        elif reset:
             # Reset existing worktree to clean full_sha on fix_branch
             run_git(worktree_path, ["checkout", "-B", fix_branch, full_sha])
             run_git(worktree_path, ["reset", "--hard", full_sha])
             run_git(worktree_path, ["clean", "-fd"])
+        else:
+            rc_anc, _, _ = run_git(worktree_path, ["merge-base", "--is-ancestor", full_sha, "HEAD"])
+            if rc_anc == 0:
+                run_git(worktree_path, ["checkout", "-B", fix_branch, "HEAD"])
+            else:
+                run_git(worktree_path, ["checkout", "-B", fix_branch, full_sha])
+                run_git(worktree_path, ["reset", "--hard", full_sha])
+                run_git(worktree_path, ["clean", "-fd"])
 
     if not worktree_path.exists():
         rc, _, err = run_git(
@@ -3445,36 +3840,29 @@ def prepare_worktree(repo_root: Path, sha: str) -> Tuple[Path, str, Path]:
                 if rc2 != 0:
                     raise RuntimeError(f"Failed to create git worktree: {err} / {err2}")
 
-    primary_nm = repo_root / "node_modules"
-    wt_nm = worktree_path / "node_modules"
-    if primary_nm.is_dir():
-        if wt_nm.is_symlink():
+    def _symlink_if_git_ignored(name: str) -> None:
+        primary_dep = repo_root / name
+        wt_dep = worktree_path / name
+        if not primary_dep.is_dir():
+            return
+        if wt_dep.is_symlink():
             try:
-                if not wt_nm.exists() or wt_nm.resolve() != primary_nm.resolve():
-                    wt_nm.unlink()
+                if not wt_dep.exists() or wt_dep.resolve() != primary_dep.resolve():
+                    wt_dep.unlink()
             except Exception:
                 pass
-        if not wt_nm.exists() and not wt_nm.is_symlink():
+        if not wt_dep.exists() and not wt_dep.is_symlink():
+            rc_ign_dir, _, _ = run_git(worktree_path, ["check-ignore", "-q", f"{name}/"])
+            rc_ign_file, _, _ = run_git(worktree_path, ["check-ignore", "-q", name])
+            if rc_ign_dir != 0 and rc_ign_file != 0:
+                return
             try:
-                os.symlink(str(primary_nm), str(wt_nm), target_is_directory=True)
+                os.symlink(str(primary_dep), str(wt_dep), target_is_directory=True)
             except Exception:
                 pass
 
-    for venv_name in (".venv", "venv"):
-        primary_venv = repo_root / venv_name
-        wt_venv = worktree_path / venv_name
-        if primary_venv.is_dir():
-            if wt_venv.is_symlink():
-                try:
-                    if not wt_venv.exists() or wt_venv.resolve() != primary_venv.resolve():
-                        wt_venv.unlink()
-                except Exception:
-                    pass
-            if not wt_venv.exists() and not wt_venv.is_symlink():
-                try:
-                    os.symlink(str(primary_venv), str(wt_venv), target_is_directory=True)
-                except Exception:
-                    pass
+    for dep_dir in ("node_modules", ".venv", "venv"):
+        _symlink_if_git_ignored(dep_dir)
 
     return worktree_path, fix_branch, report_path
 
@@ -3503,7 +3891,7 @@ def build_watchdog_prompt(job: Dict[str, Any]) -> str:
     return f"""[WATCHDOG-SESSION]
 You are the **Autonomous Code & Visual Watchdog** reviewing a newly committed change.
 
-First, read your operating skill instructions using `view_file`:
+First, read your operating skill instructions using `read_file`:
 `{SKILL_PATH}`
 
 ### Target Audit Context
@@ -3527,7 +3915,7 @@ First, read your operating skill instructions using `view_file`:
    - Stop any server process you started once browser testing is complete.
 
 3. **Immediate Bug Fixes on Isolated Branch (`{fix_branch}`)**:
-   - If you find confirmed, reproducible bugs (broken logic, crashes, build/type errors, broken UI layouts), fix them directly inside `{worktree_path}` on branch `{fix_branch}`, verify the fix, and commit with:
+   - If you find confirmed, reproducible bugs (broken logic, crashes, build/type errors, broken UI layouts), fix them directly inside `{worktree_path}` on branch `{fix_branch}`, re-run tests/checks, inspect `git status --short` and `git diff` to stage only intended files (never `.antigravity/`, symlinked dependencies, or temp logs), and commit with:
      `git commit -m "fix: resolve issues in {short_sha} [auto-review]"`
    - Do NOT auto-commit speculative refactors or architectural rewrites; document those in the report.
 
@@ -3596,6 +3984,8 @@ def queue_commit(
     # Always resolve "HEAD", "YOUNGEST", or "" to the youngest commit in the repository's history
     if sha in ("HEAD", "YOUNGEST", ""):
         info, _ = get_youngest_commit(repo_root, limit=5)
+    elif not _is_safe_git_rev(sha):
+        return None
     else:
         info = get_commit_info(repo_root, sha)
     if not info:
@@ -3604,6 +3994,8 @@ def queue_commit(
     full_sha = info["sha"]
     short_sha = info["short_sha"]
     msg_full = f"{info['subject']}\n{info.get('body', '')}"
+    if sha and not _is_safe_git_rev(sha):
+        return {"ok": False, "error": f"Invalid commit revision: {sha}"}
     reconcile_jobs(repo_root)
 
     if not force and any(tag in msg_full for tag in SKIP_TAGS):
@@ -3762,11 +4154,17 @@ def complete_job(
     bugs_count: int = 0,
     fixes_committed: bool = False,
 ) -> Dict[str, Any]:
+    if not _is_safe_git_rev(sha):
+        raise ValueError(f"Invalid commit revision: {sha}")
     info = get_commit_info(repo_root, sha)
     short_sha = info["short_sha"] if info else sha[:7]
     full_sha = info["sha"] if info else sha
     slug = repo_slug(repo_root)
     job_id = f"{slug}-{short_sha}"
+
+    verdict = str(verdict or "PASS").strip().upper()
+    if verdict not in ("PASS", "FIXED_ON_BRANCH", "NEEDS_ATTENTION"):
+        verdict = "NEEDS_ATTENTION"
 
     worktree_path = WORKTREES_DIR / f"{slug}-{short_sha}"
     fix_branch = f"fix/watchdog-{short_sha}"
@@ -3775,20 +4173,26 @@ def complete_job(
     report_md = audits_dir / f"review-{short_sha}.md"
     report_json = audits_dir / f"review-{short_sha}.json"
 
-    has_branch_commits = fixes_committed
+    actual_commits_ahead = 0
     if worktree_path.exists():
+        rc_anc, _, _ = run_git(worktree_path, ["merge-base", "--is-ancestor", full_sha, "HEAD"])
         rc_wt, wt_ahead, _ = run_git(worktree_path, ["rev-list", "--count", f"{full_sha}..HEAD"])
-        if rc_wt == 0 and wt_ahead.isdigit() and int(wt_ahead) > 0:
-            has_branch_commits = True
+        if rc_anc == 0 and rc_wt == 0 and wt_ahead.isdigit() and int(wt_ahead) > 0:
+            actual_commits_ahead = max(actual_commits_ahead, int(wt_ahead))
             _, wt_head_sha, _ = run_git(worktree_path, ["rev-parse", "HEAD"])
             if wt_head_sha.strip():
                 run_git(repo_root, ["branch", "-f", fix_branch, wt_head_sha.strip()])
 
+    rc_b_anc, _, _ = run_git(repo_root, ["merge-base", "--is-ancestor", full_sha, fix_branch])
     rc, ahead_out, _ = run_git(repo_root, ["rev-list", "--count", f"{full_sha}..{fix_branch}"])
-    if rc == 0 and ahead_out.isdigit() and int(ahead_out) > 0:
-        has_branch_commits = True
+    if rc_b_anc == 0 and rc == 0 and ahead_out.isdigit() and int(ahead_out) > 0:
+        actual_commits_ahead = max(actual_commits_ahead, int(ahead_out))
 
-    if has_branch_commits and verdict == "PASS":
+    has_branch_commits = actual_commits_ahead > 0
+
+    if not has_branch_commits and verdict == "FIXED_ON_BRANCH":
+        verdict = "NEEDS_ATTENTION"
+    elif has_branch_commits and verdict == "PASS":
         verdict = "FIXED_ON_BRANCH"
 
     # If reports were written inside the isolated worktree, preserve them in repo audits dir before cleanup
@@ -4207,6 +4611,8 @@ def get_running_job(repo_root: Optional[Path] = None, exclude_job_id: str = "") 
     Find any in-progress (running or queued) audit job for the repository.
     Reconciles jobs first to ensure terminated/completed jobs aren't reported as running.
     """
+    if sha and not _is_safe_git_rev(sha):
+        return {"ok": False, "error": f"Invalid commit revision: {sha}"}
     reconcile_jobs(repo_root)
     with StateLock():
         st = load_state()
@@ -4262,7 +4668,7 @@ def send_comment_to_job(job: Dict[str, Any], comment: str) -> Dict[str, Any]:
 
     conv_id = target_j.get("conversation_id") or find_watchdog_conversation_for_job(target_j)
     notified = False
-    if conv_id:
+    if conv_id and conv_id != "foreground-agent":
         msg = f"""[WATCHDOG-USER-COMMENT]
 The user added a comment/instruction for your in-progress audit of commit `{short_sha}`:
 "{clean_comment}"
@@ -4312,6 +4718,8 @@ def continue_job(repo_root: Optional[Path] = None, sha: str = "", job_id: str = 
     """
     Resume / continue an interrupted audit job or auto-complete if report is already present.
     """
+    if sha and not _is_safe_git_rev(sha):
+        return {"ok": False, "error": f"Invalid commit revision: {sha}"}
     reconcile_jobs(repo_root)
 
     with StateLock():
@@ -4397,7 +4805,7 @@ When your checks and visual verification testing are finished:
 python3 "{ctl_script_path}" complete --repo "{job_snapshot['repo_path']}" --sha "{job_snapshot['sha']}" --verdict <PASS|FIXED_ON_BRANCH|NEEDS_ATTENTION> --summary "<concise summary>" --bugs-count <count> --fixes-committed <true|false>
 """
 
-    if conv_id:
+    if conv_id and conv_id != "foreground-agent":
         proc = invoke_agentapi(
             ["send-message", conv_id, continue_msg],
             cwd=Path(job_snapshot["repo_path"]),
@@ -4501,12 +4909,43 @@ def _finalize_applied_fix(repo_root: Path, short_sha: str, fix_branch: str) -> N
 def apply_fix_branch(repo_root: Path, sha: str, mode: str = "cherry-pick") -> Dict[str, Any]:
     if sha.startswith("fix/watchdog-"):
         sha = sha[len("fix/watchdog-"):]
+    if not _is_safe_git_rev(sha):
+        return {"ok": False, "error": f"Invalid commit revision: {sha}"}
     info = get_commit_info(repo_root, sha)
-    short_sha = info["short_sha"] if info else sha[:7]
-    full_sha = info["sha"] if info else sha
+    if not info:
+        return {"ok": False, "error": f"Could not resolve commit '{sha}' in repository."}
+    short_sha = info["short_sha"]
+    full_sha = info["sha"]
     fix_branch = f"fix/watchdog-{short_sha}"
 
-    # 1. Check if the active working tree has uncommitted tracked modifications
+    # 0. Guard against in-progress Git operations (merge, cherry-pick, rebase, revert, bisect)
+    rc_gd, git_dir_out, _ = run_git(repo_root, ["rev-parse", "--git-dir"])
+    if rc_gd == 0 and git_dir_out:
+        git_dir = Path(git_dir_out)
+        if not git_dir.is_absolute():
+            git_dir = (repo_root / git_dir).resolve()
+        for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply"):
+            if (git_dir / marker).exists():
+                return {
+                    "ok": False,
+                    "error": "Repository has an in-progress Git operation (merge/rebase/cherry-pick). Complete or abort it before applying fixes.",
+                }
+
+    # 1. Get active branch name and guard against detached HEAD / self-apply
+    _, current_branch, _ = run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    current_branch = current_branch.strip() or "HEAD"
+    if current_branch == "HEAD":
+        return {
+            "ok": False,
+            "error": "Repository is in detached HEAD state. Please checkout a branch before applying fixes.",
+        }
+    if current_branch == fix_branch:
+        return {
+            "ok": False,
+            "error": f"Cannot apply {fix_branch} onto itself. Checkout your target branch first.",
+        }
+
+    # 2. Check if the active working tree has uncommitted tracked modifications
     rc_st, st_out, _ = run_git(repo_root, ["status", "--porcelain", "--untracked-files=no"])
     if rc_st == 0 and st_out.strip():
         dirty_lines = [l for l in st_out.splitlines() if not l.strip().endswith(".antigravity/") and ".antigravity/" not in l]
@@ -4517,30 +4956,44 @@ def apply_fix_branch(repo_root: Path, sha: str, mode: str = "cherry-pick") -> Di
                 "dirty_files": dirty_lines[:5],
             }
 
-    # 2. Check if fix_branch exists
+    # 3. Check if fix_branch exists and descends from full_sha
     rc_b, _, _ = run_git(repo_root, ["rev-parse", "--verify", f"refs/heads/{fix_branch}"])
     if rc_b != 0:
         return {"ok": False, "error": f"Branch {fix_branch} no longer exists or was already applied."}
 
-    # 3. Find commits on fix_branch ahead of full_sha
+    rc_anc, _, _ = run_git(repo_root, ["merge-base", "--is-ancestor", full_sha, fix_branch])
+    if rc_anc != 0:
+        return {"ok": False, "error": f"Branch {fix_branch} is stale or not based on commit {short_sha}."}
+
+    # 4. Find commits on fix_branch ahead of full_sha
     rc, commits_out, err = run_git(repo_root, ["rev-list", "--reverse", f"{full_sha}..{fix_branch}"])
     if rc != 0 or not commits_out:
         return {"ok": False, "error": f"No fix commits found on {fix_branch} ahead of {short_sha}."}
 
     commits = [c.strip() for c in commits_out.splitlines() if c.strip()]
 
-    # 4. Get active branch name and guard against detached HEAD
-    _, current_branch, _ = run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"])
-    current_branch = current_branch.strip() or "HEAD"
-    if current_branch == "HEAD":
-        return {
-            "ok": False,
-            "error": "Repository is in detached HEAD state. Please checkout a branch before applying fixes.",
-        }
+    # Verify non-.antigravity files were actually changed and check untracked file collisions
+    rc_files, touched_out, _ = run_git(repo_root, ["diff", "--name-only", f"{full_sha}..{fix_branch}"])
+    touched_files = [
+        f.strip() for f in touched_out.splitlines()
+        if f.strip() and not f.strip().startswith(".antigravity/")
+    ] if rc_files == 0 else []
+    if rc_files == 0 and not touched_files:
+        return {"ok": False, "error": f"Branch {fix_branch} contains no source changes outside .antigravity/."}
+
+    rc_untracked, untracked_out, _ = run_git(repo_root, ["ls-files", "--others", "--exclude-standard"])
+    if rc_untracked == 0 and untracked_out.strip() and touched_files:
+        untracked_set = {u.strip() for u in untracked_out.splitlines() if u.strip()}
+        collisions = sorted(set(touched_files) & untracked_set)
+        if collisions:
+            return {
+                "ok": False,
+                "error": "Untracked working tree files would be overwritten by applying fixes.",
+                "conflicting_files": collisions[:5],
+            }
 
     # Check if changes on fix_branch are already present in current_branch
-    rc_d, diff_out, _ = run_git(repo_root, ["diff", f"{current_branch}..{fix_branch}"])
-    if rc_d == 0 and not diff_out.strip():
+    if _is_fix_branch_applied(repo_root, full_sha, fix_branch):
         _finalize_applied_fix(repo_root, short_sha, fix_branch)
         return {
             "ok": True,
@@ -4611,6 +5064,7 @@ def main() -> int:
     p_prep = sub.add_parser("prepare", help="Prepare isolated Git worktree for a commit", parents=[p_common])
     p_prep.add_argument("--repo", required=True)
     p_prep.add_argument("--sha", default="YOUNGEST")
+    p_prep.add_argument("--reset", action="store_true", help="Reset existing worktree to target commit")
 
     p_queue = sub.add_parser(
         "queue",
@@ -4724,6 +5178,13 @@ def main() -> int:
     if getattr(args, "host", "") in ("antigravity", "auto"):
         os.environ["WATCHDOG_HOST"] = args.host
 
+    def _require_git_root(repo_arg: str) -> Optional[Path]:
+        resolved_root = resolve_git_root(repo_arg)
+        if not resolved_root:
+            print(json.dumps({"ok": False, "error": f"Not a git repository: {repo_arg}"}, indent=2))
+            return None
+        return resolved_root
+
     if args.cmd == "send-comment":
         root = resolve_git_root(args.repo) or Path(args.repo).resolve() if getattr(args, "repo", "") else None
         res = send_comment_to_running_audit(repo_root=root, comment=args.comment, job_id=getattr(args, "job_id", ""))
@@ -4779,17 +5240,23 @@ def main() -> int:
             print(f"Tracked Repos:      {len(state.get('repos', {}))}")
             print(f"Jobs ({len(state.get('jobs', []))}):")
             for j in state.get("jobs", [])[:10]:
-                print(
-                    f"  - [{j['status'].upper()}] {j['repo_name']} @ {j['short_sha']} ({j['verdict']}): {j['commit_msg']}"
-                )
+                st_label = str(j.get("status") or "queued").upper()
+                r_name = j.get("repo_name") or Path(str(j.get("repo_path") or "")).name or "repo"
+                s_sha = j.get("short_sha") or (str(j.get("sha") or "")[:7]) or "?"
+                v_label = j.get("verdict") or "PENDING"
+                c_msg = j.get("commit_msg") or ""
+                print(f"  - [{st_label}] {r_name} @ {s_sha} ({v_label}): {c_msg}")
         return 0
 
     if args.cmd == "prepare":
-        root = resolve_git_root(args.repo)
+        root = _require_git_root(args.repo)
         if not root:
-            print(json.dumps({"ok": False, "error": f"Not a git repository: {args.repo}"}))
             return 1
-        wt_path, fix_branch, report_path = prepare_worktree(root, args.sha)
+        try:
+            wt_path, fix_branch, report_path = prepare_worktree(root, args.sha, reset=bool(getattr(args, "reset", False)))
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            return 1
         print(
             json.dumps(
                 {
@@ -4847,7 +5314,9 @@ def main() -> int:
         return 0
 
     if args.cmd == "complete":
-        root = resolve_git_root(args.repo) or Path(args.repo).resolve()
+        root = _require_git_root(args.repo)
+        if not root:
+            return 1
         target_sha = args.sha
         if not target_sha:
             with StateLock():
@@ -4861,14 +5330,18 @@ def main() -> int:
                 _, head_sha, _ = run_git(root, ["rev-parse", "HEAD"])
                 target_sha = head_sha.strip()
         fixes_bool = str(args.fixes_committed).lower() in ("true", "1", "yes")
-        res = complete_job(
-            root,
-            sha=target_sha,
-            verdict=args.verdict,
-            summary=args.summary,
-            bugs_count=args.bugs_count,
-            fixes_committed=fixes_bool,
-        )
+        try:
+            res = complete_job(
+                root,
+                sha=target_sha,
+                verdict=args.verdict,
+                summary=args.summary,
+                bugs_count=args.bugs_count,
+                fixes_committed=fixes_bool,
+            )
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            return 1
         print(json.dumps({"ok": True, "result": res}, indent=2))
         return 0
 
@@ -4946,31 +5419,41 @@ def main() -> int:
         return 0
 
     if args.cmd in ("next-steps", "synthesize"):
-        root = resolve_git_root(args.repo) or Path(args.repo).resolve()
+        root = _require_git_root(args.repo)
+        if not root:
+            return 1
         res = synthesize_next_steps(root, force=args.force)
         print(json.dumps(res, indent=2))
-        return 0
+        return 0 if res.get("ok") else 1
 
     if args.cmd == "dispatch-synthesis":
-        root = resolve_git_root(args.repo) or Path(args.repo).resolve()
+        root = _require_git_root(args.repo)
+        if not root:
+            return 1
         res = dispatch_synthesis_agent(root)
         print(json.dumps(res, indent=2))
-        return 0
+        return 0 if res.get("ok") else 1
 
     if args.cmd == "check-synthesis":
-        root = resolve_git_root(args.repo) or Path(args.repo).resolve()
+        root = _require_git_root(args.repo)
+        if not root:
+            return 1
         res = check_synthesis_status(root)
         print(json.dumps(res, indent=2))
         return 0
 
     if args.cmd == "complete-synthesis":
-        root = resolve_git_root(args.repo) or Path(args.repo).resolve()
+        root = _require_git_root(args.repo)
+        if not root:
+            return 1
         res = complete_synthesis(root)
         print(json.dumps(res, indent=2))
         return 0
 
     if args.cmd == "cancel-synthesis":
-        root = resolve_git_root(args.repo) or Path(args.repo).resolve()
+        root = _require_git_root(args.repo)
+        if not root:
+            return 1
         res = cancel_synthesis(root)
         print(json.dumps(res, indent=2))
         return 0
@@ -4980,6 +5463,9 @@ def main() -> int:
         root = resolve_git_root(repo_arg) or Path(repo_arg).resolve()
         if not root.exists() or not root.is_dir():
             print(json.dumps({"ok": False, "error": f"Repository directory not found: {repo_arg}"}, indent=2))
+            return 1
+        if args.cmd == "set-goal" and not (args.set_goal or args.clear or args.refresh):
+            print(json.dumps({"ok": False, "error": "set-goal requires --goal <text> (or --clear / --refresh)."}, indent=2))
             return 1
         if args.refresh:
             res = refresh_project_goal(root)
@@ -4993,7 +5479,9 @@ def main() -> int:
         return 0
 
     if args.cmd == "conversations":
-        root = resolve_git_root(args.repo) or Path(args.repo).resolve()
+        root = _require_git_root(args.repo)
+        if not root:
+            return 1
         convs = get_project_conversations(root)
         print(json.dumps({"ok": True, "repo": str(root), "count": len(convs), "conversations": convs}, indent=2))
         return 0
@@ -5004,10 +5492,12 @@ def main() -> int:
         return 0
 
     if args.cmd == "execute-plan":
-        root = resolve_git_root(args.repo) or Path(args.repo).resolve()
+        root = _require_git_root(args.repo)
+        if not root:
+            return 1
         res = execute_plan_in_agent(root, args.plan_id, spawn_agent=not getattr(args, "no_spawn", False))
         print(json.dumps(res, indent=2))
-        return 0
+        return 0 if (res.get("ok") or res.get("alreadyRunning")) else 1
 
     if args.cmd == "prune":
         res = prune_stale_worktrees(max_age_hours=float(getattr(args, "max_age_hours", 48.0)))
@@ -5015,20 +5505,26 @@ def main() -> int:
         return 0
 
     if args.cmd == "cancel-execution":
-        root = resolve_git_root(args.repo) or Path(args.repo).resolve()
+        root = _require_git_root(args.repo)
+        if not root:
+            return 1
         res = cancel_execution(root, args.plan_id)
         print(json.dumps(res, indent=2))
-        return 0
+        return 0 if res.get("ok") else 1
 
     if args.cmd == "mark-execution-running":
-        root = resolve_git_root(args.repo) or Path(args.repo).resolve()
+        root = _require_git_root(args.repo)
+        if not root:
+            return 1
         conv_id = getattr(args, "conversation_id", "") or None
         res = mark_execution_running(root, args.plan_id, conv_id)
         print(json.dumps({"ok": True, "execution": res}, indent=2))
         return 0
 
     if args.cmd == "reconcile-executions":
-        root = resolve_git_root(args.repo) or Path(args.repo).resolve()
+        root = _require_git_root(args.repo)
+        if not root:
+            return 1
         res = reconcile_executions(root)
         print(json.dumps(res, indent=2))
         return 0

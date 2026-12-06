@@ -37,20 +37,20 @@ git clone https://github.com/sefatlmn/antigravity-watchdog.git ~/.gemini/config/
 
 *On Windows, clone into `%USERPROFILE%\.gemini\config\plugins\watchdog`.*
 
-Then open **Settings → Plugins** in Antigravity, verify that **Watchdog** is enabled, and open the Watchdog view in the auxiliary side pane.
+Then open **Settings → Plugins** in Antigravity, verify that **Watchdog** (and its `watchdog/panel` auxiliary sidecar) is enabled, and open the Watchdog view in the auxiliary side pane.
 
 ---
 
 ## Repository Layout
 
-- `plugin.json`: Antigravity plugin manifest defining the auxiliary webview panel and metadata.
+- `plugin.json`: Antigravity plugin manifest defining metadata and suggested starter prompts.
 - `PRODUCT.md` & `DESIGN.md`: Product specification and "The Command Bridge" dual-theme design system tokens and rules.
 - `rules/AGENTS.md`: Project-level agent instructions for Watchdog audits and Next Steps synthesis.
 - `skills/`:
   - `skills/watchdog-auditor/`: Autonomous post-commit code review and visual verification skill.
   - `skills/next-steps-synthesizer/`: Post-commit planning and next-step proposal synthesizer.
 - `sidecars/panel/`: Embedded auxiliary panel webview:
-  - `sidecar.json`: Antigravity auxiliary pane sidecar manifest and launch configuration.
+  - `sidecar.json`: Antigravity auxiliary pane sidecar manifest (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) and launch configuration.
   - `main.mjs`: Node.js sidecar service integrating with Antigravity's `sidecar_sdk` (or bundled fallback).
   - `standalone_sdk.mjs`: Loopback HTTP server fallback used outside Antigravity with token/cookie authentication and body size guards.
   - `view-model.js`: Reactive UI state, badge computations, and selection logic.
@@ -70,6 +70,9 @@ The controller script can also be queried directly from the command line:
 ```bash
 # Check repository status and recent audits
 python3 scripts/watchdog_ctl.py status
+
+# Prepare an isolated worktree without resetting existing commits (use --reset to force reset)
+python3 scripts/watchdog_ctl.py prepare --repo . --sha HEAD
 
 # Queue an audit for HEAD with optional focus notes (aliases: queue, queue-commit)
 python3 scripts/watchdog_ctl.py queue --repo . --comment "Check edge case handling"

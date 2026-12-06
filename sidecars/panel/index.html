@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
   <title>Watchdog &amp; Next Steps</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/styles.css?v=20">
@@ -13,11 +14,11 @@
     <!-- Minimalist Header -->
     <header class="header">
       <div class="header-title">
-        <span class="icon"><svg class="icon-svg" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91c4.59-1.15 8-5.86 8-10.91V5L12 2zm6 9.09c0 4-2.55 7.7-6 8.83c-3.45-1.13-6-4.82-6-8.83v-4.7l6-2.25l6 2.25v4.7z"/></svg></span>
+        <span class="icon"><svg class="icon-svg" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91c4.59-1.15 8-5.86 8-10.91V5L12 2zm6 9.09c0 4-2.55 7.7-6 8.83c-3.45-1.13-6-4.82-6-8.83v-4.7l6-2.25l6 2.25v4.7z"/></svg></span>
         <h1>Watchdog</h1>
       </div>
       <div class="header-actions">
-        <button id="btn-sync" type="button" class="icon-btn" title="Sync Git history &amp; refresh"><svg class="icon-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg></button>
+        <button id="btn-sync" type="button" class="icon-btn" title="Sync Git history &amp; refresh" aria-label="Sync Git history and refresh"><svg class="icon-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg></button>
       </div>
     </header>
 
@@ -28,7 +29,7 @@
           <span id="repo-name" class="repo-name">Detecting project…</span>
           <span id="repo-branch" class="branch-tag">–</span>
         </div>
-        <select id="select-repo" class="repo-select" hidden title="Switch repository"></select>
+        <select id="select-repo" class="repo-select" hidden title="Switch repository" aria-label="Switch repository"></select>
       </div>
 
       <div id="latest-commit-details" class="commit-info">
@@ -44,11 +45,11 @@
 
     <!-- Dual Tab Switcher -->
     <nav class="tab-switcher" role="tablist" aria-label="Views">
-      <button id="tab-btn-audits" type="button" role="tab" class="tab-btn active" aria-selected="true" aria-controls="tab-pane-audits">
+      <button id="tab-btn-audits" type="button" role="tab" class="tab-btn active" aria-selected="true" aria-controls="tab-pane-audits" tabindex="0">
         <span class="tab-title">Audits</span>
         <span id="tab-badge-audits" class="tab-badge" hidden>0</span>
       </button>
-      <button id="tab-btn-next-steps" type="button" role="tab" class="tab-btn" aria-selected="false" aria-controls="tab-pane-next-steps">
+      <button id="tab-btn-next-steps" type="button" role="tab" class="tab-btn" aria-selected="false" aria-controls="tab-pane-next-steps" tabindex="-1">
         <span class="tab-title">Next Steps</span>
         <span id="tab-badge-proposals" class="tab-badge" hidden>0</span>
       </button>
@@ -114,7 +115,7 @@
           </div>
           <div class="report-actions">
             <button id="btn-send-report-chat" type="button" class="btn small-btn secondary" title="Send findings to conversation">Send to Chat</button>
-            <button id="btn-close-report" type="button" class="icon-btn close-btn" title="Close report"><svg class="icon-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+            <button id="btn-close-report" type="button" class="icon-btn close-btn" title="Close report" aria-label="Close report"><svg class="icon-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
           </div>
         </div>
         <div id="report-content" class="report-body markdown-rendered"></div>
@@ -130,7 +131,7 @@
             <h2>Project Goal &amp; Direction</h2>
           </div>
           <div class="goal-header-actions">
-            <button id="btn-refresh-goal" type="button" class="icon-btn" title="Review codebase &amp; refresh project goal"><svg class="icon-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg></button>
+            <button id="btn-refresh-goal" type="button" class="icon-btn" title="Review codebase &amp; refresh project goal" aria-label="Refresh project goal"><svg class="icon-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg></button>
             <button id="btn-edit-goal" type="button" class="btn small-btn secondary" title="Edit project goal">Edit</button>
           </div>
         </div>
@@ -140,7 +141,7 @@
         </div>
 
         <form id="ns-goal-edit-form" class="goal-edit-form" hidden>
-          <textarea id="input-goal" class="goal-textarea" rows="2" placeholder="Define the primary goal or milestone for this project…"></textarea>
+          <textarea id="input-goal" class="goal-textarea" rows="2" placeholder="Define the primary goal or milestone for this project…" aria-label="Project goal"></textarea>
           <div class="goal-edit-actions">
             <button id="btn-save-goal" type="submit" class="btn small-btn primary-btn">Save Goal</button>
             <button id="btn-cancel-goal" type="button" class="btn small-btn secondary">Cancel</button>
@@ -156,11 +157,11 @@
             <h2>Proposed Next Steps</h2>
           </div>
           <div class="section-header-actions">
-            <button id="btn-cancel-synthesis-header" type="button" class="btn-cancel-mini" title="Cancel ongoing next steps refresh" hidden onclick="cancelNextStepsRefresh()">
-              <svg class="icon-svg" width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+            <button id="btn-cancel-synthesis-header" type="button" class="btn-cancel-mini" title="Cancel ongoing next steps refresh" hidden>
+              <svg class="icon-svg" width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
               <span>Stop</span>
             </button>
-            <button id="btn-refresh-proposals" type="button" class="icon-btn" title="Re-evaluate &amp; synthesize next steps"><svg class="icon-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg></button>
+            <button id="btn-refresh-proposals" type="button" class="icon-btn" title="Re-evaluate &amp; synthesize next steps" aria-label="Synthesize next steps"><svg class="icon-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg></button>
           </div>
         </div>
 
@@ -183,7 +184,7 @@
           <div class="modal-actions">
             <button id="modal-btn-execute" type="button" class="btn small-btn primary-btn" title="Launch agent or prepare execution prompt">Execute in Agent</button>
             <button id="modal-btn-copy" type="button" class="btn small-btn secondary" title="Copy markdown plan">Copy Plan</button>
-            <button id="modal-btn-close" type="button" class="icon-btn close-btn" title="Close plan modal"><svg class="icon-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+            <button id="modal-btn-close" type="button" class="icon-btn close-btn" title="Close plan modal" aria-label="Close plan modal"><svg class="icon-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
           </div>
         </div>
         <div id="modal-plan-content" class="modal-body markdown-rendered"></div>

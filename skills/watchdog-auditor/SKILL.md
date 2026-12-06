@@ -77,9 +77,9 @@ When the repository contains a web frontend or full-stack application:
 - For every **confirmed, reproducible bug** (broken logic, runtime crash, type/build error, broken UI layout, unhandled exception):
   1. Edit the files **inside `WORKTREE_PATH`** (on branch `fix/watchdog-<short_sha>`).
   2. Re-run the relevant typecheck/tests and re-verify in Playwright MCP to prove the fix works.
-  3. Commit the fix inside `WORKTREE_PATH` with the `[auto-review]` tag:
+  3. Inspect `git status --short` and `git diff` inside `WORKTREE_PATH`, then stage only the intended source/test files (never `.antigravity/`, symlinked `node_modules`/`.venv`/`venv`, or temporary server logs), re-verify checks pass after staging, and commit with the `[auto-review]` tag:
      ```bash
-     git add -A
+     git add <intended-files>
      git commit -m "fix: resolve issues found in <short_sha> [auto-review]"
      ```
 - **Do NOT** auto-commit speculative architectural refactors, dependency upgrades, or subjective redesigns — document those clearly in the **Architecture, Performance, Functionality & Scalability Proposals** section of the report instead.

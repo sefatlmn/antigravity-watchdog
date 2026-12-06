@@ -1,7 +1,7 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -24,11 +24,47 @@ const { SidecarApp, Response } = isStandaloneMode
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(HERE, '..', '..');
 const WATCHDOG_CTL_SCRIPT = join(PLUGIN_ROOT, 'scripts', 'watchdog_ctl.py');
+
+function resolveAppDataDir() {
+  const direct = (process.env.ANTIGRAVITY_APP_DATA_DIR || '').trim();
+  if (direct) return resolve(direct);
+  const sidecarAppData = (process.env.ANTIGRAVITY_SIDECAR_APP_DATA_DIR || '').trim();
+  if (sidecarAppData && isAbsolute(sidecarAppData)) return resolve(sidecarAppData);
+  const execDataDir = (process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || '').trim();
+  if (execDataDir) {
+    let cur = resolve(execDataDir);
+    while (cur && cur !== dirname(cur)) {
+      if (basename(cur) === 'sidecar_data') {
+        const parent = dirname(cur);
+        if (parent && parent !== cur) return parent;
+      }
+      cur = dirname(cur);
+    }
+  }
+  return join(homedir(), '.gemini', 'antigravity');
+}
+
 // Same data directory as watchdog_ctl.py, so both hosts read one state file.
-const WATCHDOG_DIR = join(process.env.ANTIGRAVITY_APP_DATA_DIR || join(homedir(), '.gemini', 'antigravity'), 'watchdog');
+const APP_DATA_DIR = resolveAppDataDir();
+const WATCHDOG_DIR = join(APP_DATA_DIR, 'watchdog');
 const STATE_FILE = join(WATCHDOG_DIR, 'state.json');
 
 const app = new SidecarApp();
+
+function isSafeGitRev(rev) {
+  if (typeof rev !== 'string') return false;
+  const s = rev.trim();
+  if (!s || s.startsWith('-') || s.includes('..') || s.includes('@{/')) return false;
+  return !/[\x00\n\r\t\s]/.test(s);
+}
+
+function buildChildPath() {
+  if (process.platform === 'win32') {
+    return process.env.Path || process.env.PATH || '';
+  }
+  const base = process.env.PATH || '';
+  return `/opt/homebrew/bin:/usr/local/bin:${base}`;
+}
 
 function normalizeFsPath(uriOrPath) {
   if (!uriOrPath) return '';
@@ -50,6 +86,9 @@ function normalizeFsPath(uriOrPath) {
   }
   if (/^\/[a-zA-Z]:([\\/]|$)/.test(s)) {
     s = s.slice(1);
+  }
+  if (/^[a-z]:([\\/]|$)/.test(s)) {
+    s = s[0].toUpperCase() + s.slice(1);
   }
   if (/^[a-zA-Z]:[/\\]*$/.test(s)) {
     return s.slice(0, 2) + '\\';
@@ -164,7 +203,22 @@ const SKIP_TAGS = ['[auto-review]', '[watchdog]', '[skip-watchdog]'];
 const readLocal = (name) => readFileSync(join(HERE, name), 'utf8');
 
 let activeStandaloneWorkspaces = process.env.WATCHDOG_REPO ? [resolve(process.env.WATCHDOG_REPO)] : [];
+const HOME_REAL = getRealPath(homedir());
+const MAX_KNOWN_REPOS = 32;
 const knownDiscoveredRepos = new Set();
+function addKnownRepo(repoPath) {
+  if (!repoPath) return;
+  const resolved = resolve(repoPath);
+  if (resolved === HOME_REAL || resolved === '/' || /^[a-zA-Z]:[/\\]*$/.test(resolved)) return;
+  if (knownDiscoveredRepos.has(resolved)) {
+    knownDiscoveredRepos.delete(resolved);
+  }
+  knownDiscoveredRepos.add(resolved);
+  while (knownDiscoveredRepos.size > MAX_KNOWN_REPOS) {
+    const oldest = knownDiscoveredRepos.values().next().value;
+    knownDiscoveredRepos.delete(oldest);
+  }
+}
 let cachedIndexHtml = { mtimeKey: '', html: '' };
 
 const STANDALONE_PRELOAD_JS = `// Watchdog Host Bridge (Antigravity Webview / Standalone Browser)
@@ -192,7 +246,7 @@ if (!window.sidecar) {
     }
   };
   setInterval(async () => {
-    if (document.hidden || _listeners.length === 0) return;
+    if (document.hidden || window.innerWidth === 0 || window.innerHeight === 0 || _listeners.length === 0) return;
     const uris = await _fetchWorkspaces();
     const key = uris.join('|');
     if (key && key !== _lastUrisKey) {
@@ -207,7 +261,7 @@ if (!window.sidecar) {
 
 function renderIndexHtml() {
   const assetFiles = ['index.html', 'styles.css', 'app.js'];
-  const mtimeKey = assetFiles
+  const mtimeKey = `${isStandaloneMode ? 'standalone' : 'native'}:` + assetFiles
     .map((f) => {
       try {
         return String(statSync(join(HERE, f)).mtimeMs);
@@ -223,7 +277,9 @@ function renderIndexHtml() {
   let html = readLocal('index.html');
   html = html.replace(
     /<script(?:\s+type="module")?\s+src="\/preload\.js[^"]*"><\/script>/,
-    () => `<script>\n${STANDALONE_PRELOAD_JS}\n</script>`
+    (tag) => isStandaloneMode
+      ? `<script>\n${STANDALONE_PRELOAD_JS}\n</script>`
+      : `${tag}\n  <script>\n${STANDALONE_PRELOAD_JS}\n</script>`
   );
   try {
     const css = readLocal('styles.css');
@@ -247,14 +303,17 @@ function renderIndexHtml() {
 app.page('/', () => renderIndexHtml());
 app.page('/app.js', () => readLocal('app.js'));
 app.page('/view-model.js', () => readLocal('view-model.js'));
-app.api('/preload.js', () => new Response(STANDALONE_PRELOAD_JS, { contentType: 'application/javascript' }), 'GET');
-app.page('/preload.js', () => new Response(STANDALONE_PRELOAD_JS, { contentType: 'application/javascript' }));
+if (isStandaloneMode) {
+  app.api('/preload.js', () => new Response(STANDALONE_PRELOAD_JS, { contentType: 'application/javascript' }), 'GET');
+  app.page('/preload.js', () => new Response(STANDALONE_PRELOAD_JS, { contentType: 'application/javascript' }));
+}
 app.api('/styles.css', () => new Response(readLocal('styles.css'), { contentType: 'text/css' }), 'GET');
 app.api('/api/health', () => ({ ok: true, standalone: isStandaloneMode, host: 'antigravity', pid: process.pid }), 'GET');
 const isGitRepoDir = (dirPath) => {
   if (!dirPath || dirPath === '/' || /^[a-zA-Z]:[/\\]*$/.test(dirPath)) return false;
   let cur = dirPath;
   while (cur && cur !== '/' && !/^[a-zA-Z]:[/\\]*$/.test(cur)) {
+    if (getRealPath(cur) === HOME_REAL) return false;
     if (existsSync(join(cur, '.git'))) return true;
     const parent = dirname(cur);
     if (!parent || parent === cur) break;
@@ -268,7 +327,7 @@ const handleActiveWorkspace = (data, method = 'GET') => {
     const resolved = resolve(normalizeFsPath(String(data.repoPath)));
     if (resolved && existsSync(resolved) && isGitRepoDir(resolved)) {
       activeStandaloneWorkspaces = [resolved, ...activeStandaloneWorkspaces.filter((p) => p !== resolved)].slice(0, 5);
-      knownDiscoveredRepos.add(resolved);
+      addKnownRepo(resolved);
       saveStatePatch({ active_workspace: resolved });
     }
   }
@@ -324,7 +383,10 @@ async function runPythonCtl(args, hostOverride = '') {
   }
   const childEnv = {
     ...process.env,
-    PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ''}`,
+    PATH: buildChildPath(),
+    ANTIGRAVITY_APP_DATA_DIR: APP_DATA_DIR,
+    PYTHONDONTWRITEBYTECODE: '1',
+    TERM: 'dumb',
     WATCHDOG_HOST: effectiveHost,
   };
   let lastErr = null;
@@ -344,11 +406,16 @@ async function runPythonCtl(args, hostOverride = '') {
         lastErr = err;
         continue;
       }
+      const errStderr = String(err.stderr || '');
+      if (!resolvedPythonBin && process.platform === 'win32' && (err.code === 9009 || errStderr.includes('Microsoft Store'))) {
+        lastErr = err;
+        continue;
+      }
       if (err.stdout) {
         const parsed = extractJson(String(err.stdout));
         if (parsed !== null) return parsed;
       }
-      throw new Error(err.stderr ? String(err.stderr).trim() : err.message);
+      throw new Error(errStderr.trim() || err.message);
     }
   }
   throw lastErr || new Error('Python not found');
@@ -363,7 +430,7 @@ async function runGit(repoPath, args) {
       maxBuffer: 20 * 1024 * 1024,
       env: {
         ...process.env,
-        PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ''}`,
+        PATH: buildChildPath(),
       },
     });
     return (stdout || '').trim();
@@ -387,19 +454,28 @@ function loadState() {
     try {
       const content = readFileSync(STATE_FILE, 'utf8').trim();
       if (content) {
-        state = JSON.parse(content);
-        break;
+        const parsed = JSON.parse(content);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          state = parsed;
+          break;
+        }
       }
     } catch {}
     syncSleep(15);
   }
-  if (!state || typeof state !== 'object') {
+  if (!state || typeof state !== 'object' || Array.isArray(state)) {
     state = {
       auto_dispatch: true,
       skip_docs_only: true,
       repos: {},
       jobs: [],
     };
+  }
+  if (!state.repos || typeof state.repos !== 'object' || Array.isArray(state.repos)) {
+    state.repos = {};
+  }
+  if (!Array.isArray(state.jobs)) {
+    state.jobs = [];
   }
   return state;
 }
@@ -415,9 +491,15 @@ async function reconcileViaPython(repoPaths = [], { force = false } = {}) {
   reconcileInFlight = (async () => {
     try {
       const jobs = [runPythonCtl(['reconcile-jobs'])];
-      for (const repo of repoPaths) {
-        jobs.push(runPythonCtl(['reconcile-executions', '--repo', repo]));
-        jobs.push(runPythonCtl(['check-synthesis', '--repo', repo]));
+      const uniqueRepos = [...new Set((repoPaths || []).filter((r) => r && existsSync(r)))].slice(0, 5);
+      for (const repo of uniqueRepos) {
+        const nsDir = join(repo, '.antigravity', 'next_steps');
+        if (existsSync(join(nsDir, 'execution_state.json'))) {
+          jobs.push(runPythonCtl(['reconcile-executions', '--repo', repo]));
+        }
+        if (existsSync(join(nsDir, 'synthesis_state.json'))) {
+          jobs.push(runPythonCtl(['check-synthesis', '--repo', repo]));
+        }
       }
       await Promise.allSettled(jobs);
     } finally {
@@ -457,11 +539,13 @@ function saveStatePatch(patchOrUpdater) {
     } catch {
       try {
         const stats = statSync(lockDir);
-        if (Date.now() - stats.mtimeMs > 1500) {
-          const pidFile = join(lockDir, 'pid');
+        const pidFile = join(lockDir, 'pid');
+        const pidExists = existsSync(pidFile);
+        const staleLimitMs = pidExists ? 1500 : 5000;
+        if (Date.now() - stats.mtimeMs > staleLimitMs) {
           let isAlive = false;
           try {
-            if (existsSync(pidFile)) {
+            if (pidExists) {
               const pidStr = readFileSync(pidFile, 'utf8').trim();
               const pid = parseInt(pidStr, 10);
               if (Number.isInteger(pid) && pid > 0) {
@@ -598,6 +682,9 @@ async function discoverCandidateGitRoots(uriOrPath) {
   }
 
   const resolvedDir = resolve(dir);
+  if (getRealPath(resolvedDir) === HOME_REAL || resolvedDir === '/' || /^[a-zA-Z]:[/\\]*$/.test(resolvedDir)) {
+    return [];
+  }
   const cached = gitRootsCache.get(resolvedDir);
   if (cached && Date.now() - cached.ts < GIT_ROOTS_CACHE_TTL_MS) {
     return [...cached.roots];
@@ -609,7 +696,7 @@ async function discoverCandidateGitRoots(uriOrPath) {
   const directRoot = await runGit(dir, ['rev-parse', '--show-toplevel']);
   if (directRoot) {
     const resolved = resolve(directRoot);
-    if (!resolved.includes('watchdog/worktrees') && !resolved.includes('.antigravity/worktrees')) {
+    if (getRealPath(resolved) !== HOME_REAL && !resolved.includes('watchdog/worktrees') && !resolved.includes('.antigravity/worktrees')) {
       candidates.push(resolved);
       seen.add(resolved);
       if (resolved === resolvedDir) {
@@ -664,10 +751,11 @@ const DOC_FILENAMES = new Set([
 ]);
 
 async function isDocsOnlyCommit(repoPath, sha, subject = '') {
+  if (!isSafeGitRev(sha)) return false;
   const s = (subject || '').trim().toLowerCase();
   const isDocsConventionalCommit = /^docs?(\([^)]+\))?:/i.test(s);
 
-  const out = await runGit(repoPath, ['show', '--pretty=', '--name-only', sha]);
+  const out = await runGit(repoPath, ['show', '--pretty=', '--name-only', sha, '--']);
   if (!out) return false;
   const files = out.split('\n').map((str) => str.trim()).filter(Boolean);
   if (files.length === 0) return true;
@@ -961,7 +1049,7 @@ async function collectActiveRepos(uris, state, targetRepo = '') {
   }
 
   for (const r of roots) {
-    if (r && existsSync(r)) knownDiscoveredRepos.add(resolve(r));
+    if (r && existsSync(r)) addKnownRepo(r);
   }
 
   const inspected = await Promise.all(roots.map((r) => inspectSingleRepo(r)));
@@ -1147,6 +1235,12 @@ app.api('/api/trigger', async (data) => {
       contentType: 'application/json',
     });
   }
+  if (!isSafeGitRev(sha)) {
+    return new Response(JSON.stringify({ ok: false, error: 'Invalid sha parameter' }), {
+      status: 400,
+      contentType: 'application/json',
+    });
+  }
 
   // Prevent double auditing if an audit is already running for this repo
   await reconcileViaPython([], { force: true });
@@ -1226,6 +1320,12 @@ app.api('/api/continue-audit', async (data) => {
   const repoPath = String(data?.repoPath || '').trim();
   const sha = String(data?.sha || '').trim();
   const host = String(data?.host || '').trim();
+  if (sha && !isSafeGitRev(sha)) {
+    return new Response(JSON.stringify({ ok: false, error: 'Invalid sha parameter' }), {
+      status: 400,
+      contentType: 'application/json',
+    });
+  }
 
   const ctlArgs = ['continue-job'];
   if (jobId) ctlArgs.push('--job-id', jobId);
@@ -1309,6 +1409,13 @@ app.api('/api/apply-fix', async (data) => {
   const mode = data?.mode === 'merge' ? 'merge' : 'cherry-pick';
   if (!repoPath || !sha) {
     return new Response(JSON.stringify({ error: 'Missing repoPath or sha' }), {
+      status: 400,
+      contentType: 'application/json',
+    });
+  }
+  const shaForCheck = sha.startsWith('fix/watchdog-') ? sha.slice('fix/watchdog-'.length) : sha;
+  if (!isSafeGitRev(shaForCheck)) {
+    return new Response(JSON.stringify({ ok: false, error: 'Invalid sha parameter' }), {
       status: 400,
       contentType: 'application/json',
     });

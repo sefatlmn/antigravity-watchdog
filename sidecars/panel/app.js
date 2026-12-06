@@ -34,7 +34,11 @@ function normalizeWsUri(u) {
   if (/^\/[a-zA-Z]:([\\/]|$)/.test(s)) {
     s = s.slice(1);
   }
-  return s.replace(/[\\/]+$/, '').replace(/\\/g, '/');
+  s = s.replace(/[\\/]+$/, '').replace(/\\/g, '/');
+  if (/^[a-z]:(\/|$)/.test(s)) {
+    s = s[0].toUpperCase() + s.slice(1);
+  }
+  return s;
 }
 
 function pathsOverlap(a, b) {
@@ -226,6 +230,13 @@ function isColorLight(colorStr) {
       return (0.2126 * r + 0.7152 * g + 0.0722 * b) > 135;
     }
   }
+  const srgbMatch = colorStr.match(/color\(\s*srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)/);
+  if (srgbMatch) {
+    const r = parseFloat(srgbMatch[1]);
+    const g = parseFloat(srgbMatch[2]);
+    const b = parseFloat(srgbMatch[3]);
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) > 0.53;
+  }
   const rgbMatch = colorStr.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
   if (rgbMatch) {
     const r = parseInt(rgbMatch[1], 10);
@@ -261,25 +272,36 @@ function applyThemeFromPayload(payload = {}) {
 
   const mode = isLight ? 'light' : 'dark';
   if (typeof document !== 'undefined' && document.documentElement) {
-    if (typeof document.documentElement.setAttribute === 'function') {
-      document.documentElement.setAttribute('data-theme', mode);
+    const rootEl = document.documentElement;
+    if (typeof rootEl.getAttribute !== 'function' || rootEl.getAttribute('data-theme') !== mode) {
+      if (typeof rootEl.setAttribute === 'function') {
+        rootEl.setAttribute('data-theme', mode);
+      }
     }
-    if (document.documentElement.classList && typeof document.documentElement.classList.toggle === 'function') {
-      document.documentElement.classList.toggle('theme-light', isLight);
-      document.documentElement.classList.toggle('theme-dark', !isLight);
+    if (rootEl.classList && typeof rootEl.classList.toggle === 'function') {
+      rootEl.classList.toggle('theme-light', isLight);
+      rootEl.classList.toggle('theme-dark', !isLight);
     }
-    if (document.documentElement.style) {
-      document.documentElement.style.colorScheme = mode;
+    if (rootEl.style && rootEl.style.colorScheme !== mode) {
+      rootEl.style.colorScheme = mode;
     }
   }
 }
 
-// Initial theme probe & message event listener
+// Initial theme probe, host message listener, and :root style observer (Antigravity preload.js updates :root inline style)
 window.addEventListener('message', (event) => {
   if (event.data?.type === 'theme-change') {
     applyThemeFromPayload(event.data.payload);
   }
 });
+
+if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined' && document.documentElement) {
+  try {
+    new MutationObserver(() => {
+      applyThemeFromPayload();
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ['style'] });
+  } catch {}
+}
 
 if (window.matchMedia) {
   try {
@@ -309,6 +331,9 @@ let isCancellingSynthesis = false;
 let isSyncing = false;
 let isStartingAudit = false;
 let isExecutingPlan = false;
+let isApplyingFix = false;
+let isContinuingAudit = false;
+let lastFocusedBeforeModal = null;
 
 const ICONS = {
   check: `<svg class="icon-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>`,
@@ -452,10 +477,10 @@ function parseInlineMd(text) {
   s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, rawUrl) => {
     const cleanUrl = String(rawUrl || '').trim();
     let rendered;
-    if (/^(https?:\/\/|#|\/)/i.test(cleanUrl)) {
-      rendered = `<a href="${cleanUrl}" target="_blank" rel="noopener">${label}</a>`;
+    if (/^(https?:\/\/|#|\/(?!\/))/i.test(cleanUrl)) {
+      rendered = `<a href="${cleanUrl}" target="_blank" rel="noopener noreferrer">${label}</a>`;
     } else if (/^file:\/\//i.test(cleanUrl)) {
-      rendered = `<a href="${cleanUrl}" class="file-link" data-file-url="${cleanUrl}" onclick="window.handleFileLinkClick?.(event, this)">${label}</a>`;
+      rendered = `<a href="${cleanUrl}" class="file-link" data-file-url="${cleanUrl}">${label}</a>`;
     } else {
       rendered = `${label} (${cleanUrl})`;
     }
@@ -485,11 +510,16 @@ function renderMarkdown(md) {
   let inCode = false;
   let inList = false;
   let inTable = false;
+  let inBlockquote = false;
+  const closeBlocks = () => {
+    if (inList) { html += '</ul>\n'; inList = false; }
+    if (inTable) { html += '</tbody></table>\n'; inTable = false; }
+    if (inBlockquote) { html += '</blockquote>\n'; inBlockquote = false; }
+  };
 
   for (let line of lines) {
     if (line.startsWith('```')) {
-      if (inList) { html += '</ul>\n'; inList = false; }
-      if (inTable) { html += '</tbody></table>\n'; inTable = false; }
+      closeBlocks();
       if (inCode) {
         html += '</code></pre>\n';
         inCode = false;
@@ -509,8 +539,7 @@ function renderMarkdown(md) {
 
     // Horizontal rule
     if (trimmed === '---' || trimmed === '***' || trimmed === '___') {
-      if (inList) { html += '</ul>\n'; inList = false; }
-      if (inTable) { html += '</tbody></table>\n'; inTable = false; }
+      closeBlocks();
       html += '<hr class="md-hr">\n';
       continue;
     }
@@ -518,6 +547,7 @@ function renderMarkdown(md) {
     // Table rows
     if (trimmed.startsWith('|') && trimmed.endsWith('|') && trimmed.length > 2) {
       if (inList) { html += '</ul>\n'; inList = false; }
+      if (inBlockquote) { html += '</blockquote>\n'; inBlockquote = false; }
       if (/^\|[-:\s|]+\|$/.test(trimmed)) {
         continue;
       }
@@ -531,6 +561,27 @@ function renderMarkdown(md) {
     } else if (inTable) {
       html += '</tbody></table>\n';
       inTable = false;
+    }
+
+    // Blockquotes & GitHub-style alerts
+    if (line.startsWith('> ') || trimmed === '>') {
+      if (inList) { html += '</ul>\n'; inList = false; }
+      if (!inBlockquote) {
+        html += '<blockquote>';
+        inBlockquote = true;
+      }
+      const qContent = line.startsWith('> ') ? line.slice(2) : '';
+      const alertMatch = qContent.trim().match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/i);
+      if (alertMatch) {
+        const alertTitle = alertMatch[1].charAt(0).toUpperCase() + alertMatch[1].slice(1).toLowerCase();
+        html += `<div class="md-alert-title">${alertTitle}</div>`;
+      } else if (qContent.trim()) {
+        html += `<p>${parseInlineMd(qContent)}</p>`;
+      }
+      continue;
+    } else if (inBlockquote) {
+      html += '</blockquote>\n';
+      inBlockquote = false;
     }
 
     // List items
@@ -557,16 +608,13 @@ function renderMarkdown(md) {
       html += `<h3>${parseInlineMd(line.slice(4))}</h3>\n`;
     } else if (line.startsWith('#### ')) {
       html += `<h4>${parseInlineMd(line.slice(5))}</h4>\n`;
-    } else if (line.startsWith('> ')) {
-      html += `<blockquote>${parseInlineMd(line.slice(2))}</blockquote>\n`;
     } else if (!trimmed) {
       html += '<br>\n';
     } else {
       html += `<p>${parseInlineMd(line)}</p>\n`;
     }
   }
-  if (inList) html += '</ul>\n';
-  if (inTable) html += '</tbody></table>\n';
+  closeBlocks();
   if (inCode) html += '</code></pre>\n';
   return html;
 }
@@ -587,8 +635,10 @@ function switchTab(tab) {
   if (tab === 'audits') {
     btnAudits.classList.add('active');
     btnAudits.setAttribute('aria-selected', 'true');
+    btnAudits.setAttribute('tabindex', '0');
     btnNextSteps.classList.remove('active');
     btnNextSteps.setAttribute('aria-selected', 'false');
+    btnNextSteps.setAttribute('tabindex', '-1');
 
     paneAudits.classList.add('active');
     paneAudits.removeAttribute('hidden');
@@ -600,8 +650,10 @@ function switchTab(tab) {
   } else {
     btnNextSteps.classList.add('active');
     btnNextSteps.setAttribute('aria-selected', 'true');
+    btnNextSteps.setAttribute('tabindex', '0');
     btnAudits.classList.remove('active');
     btnAudits.setAttribute('aria-selected', 'false');
+    btnAudits.setAttribute('tabindex', '-1');
 
     paneNextSteps.classList.add('active');
     paneNextSteps.removeAttribute('hidden');
@@ -663,7 +715,7 @@ function updateAuditActionUI(data, activeRepo) {
   if (commitTagBadge) {
     if (action.isAuditSkipped) {
       commitTagBadge.hidden = false;
-      commitTagBadge.className = 'applied-badge small-applied-tag warn-pill';
+      commitTagBadge.className = 'applied-badge small-applied-tag warn warn-pill';
       commitTagBadge.textContent = 'Review Skipped';
     } else if (action.isAppliedFix) {
       commitTagBadge.hidden = false;
@@ -860,8 +912,8 @@ function renderSynthesisLoadingHtml() {
         <div class="proposals-progress-bar" id="ns-progress-bar" style="width: 15%;"></div>
       </div>
       <div class="proposals-loading-actions">
-        <button id="btn-cancel-synthesis-card" type="button" class="btn small-btn secondary btn-cancel-action" onclick="cancelNextStepsRefresh()">
-          <svg class="icon-svg" width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+        <button id="btn-cancel-synthesis-card" type="button" class="btn small-btn secondary btn-cancel-action" data-action="cancel-synthesis">
+          <svg class="icon-svg" width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
           <span>Stop Refresh</span>
         </button>
       </div>
@@ -1380,7 +1432,15 @@ async function openPlanModal(planPath, planFile, planId, title, badge) {
       }
     }
 
-    $('plan-modal').hidden = false;
+    lastFocusedBeforeModal = typeof document !== 'undefined' ? document.activeElement : null;
+    const modal = $('plan-modal');
+    if (modal) {
+      modal.hidden = false;
+      const focusTarget = $('modal-btn-close') || modal.querySelector?.('button');
+      if (focusTarget && typeof focusTarget.focus === 'function') {
+        focusTarget.focus();
+      }
+    }
   } catch (err) {
     toast(`Error loading plan: ${err.message}`, true);
   }
@@ -1390,6 +1450,22 @@ function closePlanModal() {
   const modal = $('plan-modal');
   if (modal) modal.hidden = true;
   activePlanModalData = null;
+  if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === 'function') {
+    try { lastFocusedBeforeModal.focus(); } catch {}
+  }
+  lastFocusedBeforeModal = null;
+}
+
+function resetRepoTransientUI() {
+  const reportCard = $('report-card');
+  if (reportCard) reportCard.hidden = true;
+  activeReportText = '';
+  activeReportSha = '';
+  const gForm = $('ns-goal-edit-form');
+  const gView = $('ns-goal-view');
+  if (gForm) gForm.hidden = true;
+  if (gView) gView.hidden = false;
+  closePlanModal();
 }
 
 async function executePlan(planId) {
@@ -1688,7 +1764,11 @@ async function sendCommentToAuditor(repoPath, comment, jobId) {
   }
 }
 
-async function continueAudit(jobId, repoPath, sha) {
+async function continueAudit(jobId, repoPath, sha, triggerBtn = null) {
+  if (isContinuingAudit) return;
+  isContinuingAudit = true;
+  const wasDisabled = Boolean(triggerBtn?.disabled);
+  if (triggerBtn) triggerBtn.disabled = true;
   try {
     toast('Resuming Watchdog audit…');
     const res = await callApi('/api/continue-audit', { body: { jobId, repoPath, sha } });
@@ -1723,10 +1803,17 @@ async function continueAudit(jobId, repoPath, sha) {
     await syncGit({ silent: true });
   } catch (err) {
     toast(`Failed to continue audit: ${err.message}`, true);
+  } finally {
+    isContinuingAudit = false;
+    if (triggerBtn && !wasDisabled) triggerBtn.disabled = false;
   }
 }
 
-async function applyFix(repoPath, sha) {
+async function applyFix(repoPath, sha, triggerBtn = null) {
+  if (isApplyingFix) return;
+  isApplyingFix = true;
+  const wasDisabled = Boolean(triggerBtn?.disabled);
+  if (triggerBtn) triggerBtn.disabled = true;
   const activeRepo = getActiveRepo();
   const branch = activeRepo?.branch || 'current branch';
   try {
@@ -1740,6 +1827,9 @@ async function applyFix(repoPath, sha) {
     await syncGit({ silent: true });
   } catch (err) {
     toast(`Failed to apply fix: ${err.message}`, true);
+  } finally {
+    isApplyingFix = false;
+    if (triggerBtn && !wasDisabled) triggerBtn.disabled = false;
   }
 }
 
@@ -1810,11 +1900,32 @@ async function toggleArchiveJob(jobId, archived) {
 }
 
 async function init() {
-  // Tabs click listeners
+  // Tabs click & keyboard arrow navigation
   const btnAudits = $('tab-btn-audits');
   const btnNextSteps = $('tab-btn-next-steps');
   if (btnAudits) btnAudits.addEventListener('click', () => switchTab('audits'));
   if (btnNextSteps) btnNextSteps.addEventListener('click', () => switchTab('next-steps'));
+  const tabSwitcher = document.querySelector?.('.tab-switcher');
+  if (tabSwitcher && typeof tabSwitcher.addEventListener === 'function') {
+    tabSwitcher.addEventListener('keydown', (e) => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+      e.preventDefault();
+      const targetTab = (e.key === 'Home' || (e.key === 'ArrowLeft' && activeTab === 'next-steps') || (e.key === 'ArrowRight' && activeTab === 'next-steps'))
+        ? 'audits'
+        : 'next-steps';
+      switchTab(targetTab);
+      const focusBtn = targetTab === 'audits' ? $('tab-btn-audits') : $('tab-btn-next-steps');
+      if (focusBtn && typeof focusBtn.focus === 'function') focusBtn.focus();
+    });
+  }
+
+  // Delegated file-link navigation (replaces inline onclick handlers)
+  document.addEventListener('click', (e) => {
+    const fileLink = e.target?.closest?.('a.file-link');
+    if (fileLink) {
+      window.handleFileLinkClick?.(e, fileLink);
+    }
+  });
 
   // Header actions
   const btnSync = $('btn-sync');
@@ -1908,9 +2019,11 @@ async function init() {
     };
   }
 
-  // Next Steps refresh
+  // Next Steps refresh & cancel
   const btnRefreshProposals = $('btn-refresh-proposals');
   if (btnRefreshProposals) btnRefreshProposals.addEventListener('click', () => refreshProposals(false));
+  const btnCancelSynthHeader = $('btn-cancel-synthesis-header');
+  if (btnCancelSynthHeader) btnCancelSynthHeader.addEventListener('click', () => window.cancelNextStepsRefresh?.());
 
   // Proposal cards actions delegation
   const propList = $('proposals-list');
@@ -1931,6 +2044,8 @@ async function init() {
         executePlan(btn.dataset.planId);
       } else if (action === 'cancel-execution') {
         cancelPlanExecution(btn.dataset.planId);
+      } else if (action === 'cancel-synthesis') {
+        window.cancelNextStepsRefresh?.();
       }
     });
   }
@@ -1957,10 +2072,25 @@ async function init() {
     });
   }
 
-  // Global Escape key dismisses modal or report
+  // Global Escape dismissal and modal Tab focus trap
   document.addEventListener('keydown', (e) => {
+    const modal = $('plan-modal');
+    if (modal && !modal.hidden && e.key === 'Tab') {
+      const focusable = Array.from(modal.querySelectorAll('button:not([disabled]), a[href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'));
+      if (focusable.length > 0) {
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+      return;
+    }
     if (e.key === 'Escape') {
-      const modal = $('plan-modal');
       if (modal && !modal.hidden) {
         closePlanModal();
         return;
@@ -1992,6 +2122,7 @@ async function init() {
       userExplicitlySelectedRepo = true;
       selectedRepoPath = e.target.value;
       archivedVisibleLimit = 10;
+      resetRepoTransientUI();
       if (currentDashboard) renderDashboard(currentDashboard);
     });
   }
@@ -2001,9 +2132,9 @@ async function init() {
     if (!btn) return;
     const action = btn.dataset.action;
     if (action === 'continue-audit') {
-      continueAudit(btn.dataset.jobId, btn.dataset.repo, btn.dataset.sha);
+      continueAudit(btn.dataset.jobId, btn.dataset.repo, btn.dataset.sha, btn);
     } else if (action === 'apply-fix') {
-      applyFix(btn.dataset.repo, btn.dataset.sha);
+      applyFix(btn.dataset.repo, btn.dataset.sha, btn);
     } else if (action === 'view-report') {
       openReport(btn.dataset.report, btn.dataset.sha);
     } else if (action === 'archive') {
@@ -2094,10 +2225,17 @@ async function init() {
       workspaceUris = uris || [];
       selectedRepoPath = '';
       userExplicitlySelectedRepo = false;
+      resetRepoTransientUI();
       syncGit({ silent: true });
     });
   }
 
+  const isPanelHidden = () => Boolean(
+    document.hidden ||
+    (typeof window.innerWidth === 'number' && typeof window.innerHeight === 'number' && (window.innerWidth === 0 || window.innerHeight === 0))
+  );
+
+  let wasPanelHidden = isPanelHidden();
   let pollTimeout = null;
   function scheduleNextPoll() {
     clearTimeout(pollTimeout);
@@ -2112,7 +2250,7 @@ async function init() {
     const delay = (hasRunningJob || hasRunningExecution) ? 2500 : 8000;
     pollTimeout = setTimeout(async () => {
       try {
-        if (!document.hidden) {
+        if (!isPanelHidden()) {
           await syncGit({ silent: true });
         }
       } finally {
@@ -2130,11 +2268,23 @@ async function init() {
   }
 
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) {
+    wasPanelHidden = isPanelHidden();
+    if (!wasPanelHidden) {
       syncGit({ silent: true });
       scheduleNextPoll();
     }
   });
+
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', () => {
+      const nowHidden = isPanelHidden();
+      if (wasPanelHidden && !nowHidden) {
+        syncGit({ silent: true });
+        scheduleNextPoll();
+      }
+      wasPanelHidden = nowHidden;
+    });
+  }
 }
 
 // Run init when DOM is loaded

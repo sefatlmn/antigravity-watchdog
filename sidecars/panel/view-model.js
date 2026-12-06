@@ -40,7 +40,11 @@ export function normalizeWsUri(u) {
   if (/^\/[a-zA-Z]:([\\/]|$)/.test(s)) {
     s = s.slice(1);
   }
-  return s.replace(/[\\/]+$/, '').replace(/\\/g, '/');
+  s = s.replace(/[\\/]+$/, '').replace(/\\/g, '/');
+  if (/^[a-z]:(\/|$)/.test(s)) {
+    s = s[0].toUpperCase() + s.slice(1);
+  }
+  return s;
 }
 
 /**

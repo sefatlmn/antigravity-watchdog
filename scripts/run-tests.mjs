@@ -51,9 +51,10 @@ async function main() {
     );
     assert.equal(parentWsTest?.repoName, 'antigravity-watchdog');
 
-    // normalizeWsUri
+    // normalizeWsUri (including lowercase Windows drive letters)
     assert.equal(vmodel.normalizeWsUri('file:///Users/sefa/%23KdG/Sandbox/'), '/Users/sefa/#KdG/Sandbox');
     assert.equal(vmodel.normalizeWsUri('file:///C:/Users/test/workspace/'), 'C:/Users/test/workspace');
+    assert.equal(vmodel.normalizeWsUri('file:///c%3A/Users/test/workspace/'), 'C:/Users/test/workspace');
     assert.equal(vmodel.normalizeWsUri('/plain/path/with/trailing/slash///'), '/plain/path/with/trailing/slash');
     assert.equal(vmodel.normalizeWsUri(''), '');
 
@@ -301,12 +302,32 @@ async function main() {
       });
       assert.equal(badJsonRes.status, 400, 'Malformed JSON body must return 400');
 
-      // 10. Cross-origin Origin header rejected with 403
+      // 10. Cross-origin Origin header & mismatched localhost port rejected with 403
       const corsEvilRes = await fetch(`http://127.0.0.1:${testPort}/api/dashboard`, {
         method: 'GET',
         headers: { 'Origin': 'http://evil.example' },
       });
       assert.equal(corsEvilRes.status, 403, 'Cross-origin Origin header must be rejected with 403');
+
+      const corsWrongPortRes = await fetch(`http://127.0.0.1:${testPort}/api/dashboard`, {
+        method: 'GET',
+        headers: { 'Origin': 'http://127.0.0.1:3000' },
+      });
+      assert.equal(corsWrongPortRes.status, 403, 'Mismatched localhost Origin port must be rejected with 403');
+
+      const corsSamePortRes = await fetch(`http://127.0.0.1:${testPort}/api/dashboard`, {
+        method: 'POST',
+        headers: { 'Origin': `http://127.0.0.1:${testPort}`, 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(corsSamePortRes.status, 200, 'Matching localhost Origin port must be allowed');
+
+      const sameSiteFetchRes = await fetch(`http://127.0.0.1:${testPort}/api/dashboard`, {
+        method: 'POST',
+        headers: { 'Sec-Fetch-Site': 'same-site', 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(sameSiteFetchRes.status, 403, 'Sec-Fetch-Site: same-site must be rejected with 403');
 
       // 11. Non-application/json POST with body rejected with 415
       const textPostRes = await fetch(`http://127.0.0.1:${testPort}/api/test-secure`, {
@@ -615,6 +636,19 @@ async function main() {
     await sandbox.executePlan('prop-1');
     assert.equal(startConvCalls, 0, 'startConversation must NOT be called when backend dispatched: true');
     assert.ok(toastEl.textContent.includes('Agent conversation started'));
+
+    // Test isColorLight (hex, rgb, color(srgb ...))
+    assert.equal(sandbox.isColorLight('color(srgb 0.98 0.98 0.99)'), true);
+    assert.equal(sandbox.isColorLight('color(srgb 0.04 0.06 0.10)'), false);
+    assert.equal(sandbox.isColorLight('#ffffff'), true);
+    assert.equal(sandbox.isColorLight('#0b0f19'), false);
+
+    // Test parseInlineMd security (block protocol-relative // links, enforce rel="noopener noreferrer", no inline onclick)
+    const mdProtoRel = sandbox.parseInlineMd('[bad](//evil.example/steal) and [good](https://example.com)');
+    assert.ok(!mdProtoRel.includes('href="//evil.example'), 'Protocol-relative // link must not become an anchor');
+    assert.ok(mdProtoRel.includes('rel="noopener noreferrer"'), 'External links must include rel="noopener noreferrer"');
+    const mdFileLink = sandbox.parseInlineMd('[file](file:///Users/test/a.md)');
+    assert.ok(mdFileLink.includes('class="file-link"') && !mdFileLink.includes('onclick='), 'file:// link must avoid inline onclick');
   });
 
   // =========================================================================
@@ -832,22 +866,35 @@ with tempfile.TemporaryDirectory() as tmp_appdata_str:
         assert not any("node_modules" in f for f in pr_codebase["all_source_files"]), "node_modules must be pruned"
         assert not any(".antigravity" in f for f in pr_codebase["all_source_files"]), ".antigravity must be pruned"
 
-    # 9. Next Steps Proposal Target Files Integrity (restore next_steps dir after check)
-    real_ns = Path(${JSON.stringify(rootDir)}) / ".antigravity" / "next_steps"
-    ns_backup = tmp_appdata / "next_steps_backup"
-    if real_ns.exists():
-        shutil.copytree(real_ns, ns_backup)
-    try:
-        proposals_res = ctl.synthesize_next_steps(Path(${JSON.stringify(rootDir)}), force=True)
-        assert proposals_res.get("ok") is True
-        for prop in proposals_res.get("proposals", []):
-            for aff in prop.get("affectedFiles", []):
-                aff_p = Path(${JSON.stringify(rootDir)}) / aff
-                assert aff_p.exists(), f"Proposed affected file does not exist: {aff}"
-    finally:
-        if ns_backup.exists():
-            shutil.rmtree(real_ns, ignore_errors=True)
-            shutil.copytree(ns_backup, real_ns)
+    # 9. Next Steps Proposal Target Files Integrity (in isolated temp git repo, never mutating real repo)
+    def _git(repo_dir, *args):
+        return subprocess.run(["git", *args], cwd=repo_dir, check=True, capture_output=True, text=True)
+
+    ns_repo = tmp_appdata / "ns_repo"
+    (ns_repo / "src").mkdir(parents=True)
+    (ns_repo / "sidecars" / "panel").mkdir(parents=True)
+    (ns_repo / "README.md").write_text("# Demo App\\n\\nAutomated CLI & UI toolkit.", encoding="utf-8")
+    (ns_repo / "PRODUCT.md").write_text("# Product\\n\\n## Product Purpose\\nDeliver reliable workflows.\\n", encoding="utf-8")
+    (ns_repo / "package.json").write_text(json.dumps({"name": "demo-app", "scripts": {"test": "npm test"}, "devDependencies": {"typescript": "^5.0.0"}}), encoding="utf-8")
+    (ns_repo / "package-lock.json").write_text("{}", encoding="utf-8")
+    (ns_repo / "src" / "index.ts").write_text("export const ok = true;\\n", encoding="utf-8")
+    (ns_repo / "sidecars" / "panel" / "app.js").write_text("console.log('ui');\\n", encoding="utf-8")
+    (ns_repo / ".env").write_text("API_KEY=sk-secret1234567890abcdef\\n", encoding="utf-8")
+    _git(ns_repo, "init")
+    _git(ns_repo, "checkout", "-B", "main")
+    _git(ns_repo, "config", "user.email", "test@example.com")
+    _git(ns_repo, "config", "user.name", "Test User")
+    _git(ns_repo, "add", ".")
+    _git(ns_repo, "commit", "-m", "feat: add panel and lockfile")
+
+    proposals_res = ctl.synthesize_next_steps(ns_repo, force=True)
+    assert proposals_res.get("ok") is True
+    assert len(proposals_res.get("proposals", [])) == 4, f"Expected 4 proposals, got {len(proposals_res.get('proposals', []))}"
+    for prop in proposals_res.get("proposals", []):
+        for aff in prop.get("affectedFiles", []):
+            assert not aff.endswith("package-lock.json"), f"Lockfile must not be selected as affectedFile: {aff}"
+            assert not aff.endswith(".env"), f"Secret .env file must not be selected: {aff}"
+            assert (ns_repo / aff).exists(), f"Proposed affected file does not exist: {aff}"
 
     # 10. Transcript extraction formats (USER_INPUT, USER, and Task subagent messages)
     with tempfile.TemporaryDirectory() as tmp_t_dir:
@@ -874,7 +921,7 @@ with tempfile.TemporaryDirectory() as tmp_appdata_str:
     # 11. CLI subcommand aliases (queue-commit, synthesize, get-goal, set-goal)
     py_bin = sys.executable
     ctl_script = str(Path(${JSON.stringify(rootDir)}) / "scripts" / "watchdog_ctl.py")
-    cli_env = {**os.environ, "ANTIGRAVITY_APP_DATA_DIR": tmp_appdata_str}
+    cli_env = {**os.environ, "ANTIGRAVITY_APP_DATA_DIR": tmp_appdata_str, "WATCHDOG_DISABLE_AGENTAPI": "1", "PYTHONDONTWRITEBYTECODE": "1"}
 
     proc_q = subprocess.run([py_bin, ctl_script, "queue-commit", "--help"], capture_output=True, text=True, env=cli_env)
     assert proc_q.returncode == 0
@@ -889,9 +936,6 @@ with tempfile.TemporaryDirectory() as tmp_appdata_str:
     proc_sg = subprocess.run([py_bin, ctl_script, "set-goal", "--help"], capture_output=True, text=True, env=cli_env)
     assert proc_sg.returncode == 0
     assert "--goal" in proc_sg.stdout
-
-    def _git(repo_dir, *args):
-        return subprocess.run(["git", *args], cwd=repo_dir, check=True, capture_output=True, text=True)
 
     cli_goal_repo = tmp_appdata / "cli_goal_repo"
     cli_goal_repo.mkdir()
@@ -1205,7 +1249,7 @@ with tempfile.TemporaryDirectory() as tmp_appdata_str:
 
     const token = 'int-test-token';
     const child = spawn(process.execPath, [path.join(rootDir, 'sidecars/panel/main.mjs')], {
-      env: {
+        env: {
         ...process.env,
         HOME: fakeHome,
         ANTIGRAVITY_APP_DATA_DIR: appData,
@@ -1213,6 +1257,7 @@ with tempfile.TemporaryDirectory() as tmp_appdata_str:
         WATCHDOG_PANEL_PORT: '0',
         WATCHDOG_REPO: realRepo,
         ANTIGRAVITY_SIDECAR_WEB_PORT: '',
+        WATCHDOG_DISABLE_AGENTAPI: '1',
         PYTHONDONTWRITEBYTECODE: '1',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -1291,10 +1336,392 @@ with tempfile.TemporaryDirectory() as tmp_appdata_str:
       const marked = readState().jobs.find((j) => j.id === trig.json.job.id);
       assert.equal(marked.status, 'running');
       assert.equal(marked.conversation_id, 'conv-int-1');
+
+      // unsafe sha rejected with 400 on trigger & apply-fix
+      const badTrig = await call('/api/trigger', { repoPath: realRepo, sha: '--output=/tmp/pwn' });
+      assert.equal(badTrig.status, 400, 'Unsafe leading-dash sha on /api/trigger must return 400');
+      const badApply = await call('/api/apply-fix', { repoPath: realRepo, sha: '../bad' });
+      assert.equal(badApply.status, 400, 'Unsafe sha on /api/apply-fix must return 400');
     } finally {
       child.kill();
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  // =========================================================================
+  // 8. Controller Git Isolation, Fix-Branch Safety, & Complete Verification
+  // =========================================================================
+  await runTest('scripts/watchdog_ctl.py: Git option injection, worktree safety, fix-branch guards, complete_job', async () => {
+    const pyOut = execFileSync('python3', [
+      '-c',
+      `
+import sys, os, json, subprocess, tempfile, shutil
+from pathlib import Path
+
+sys.path.insert(0, ${JSON.stringify(rootDir)})
+import scripts.watchdog_ctl as ctl
+
+def _git(repo_dir, *args):
+    return subprocess.run(["git", *args], cwd=repo_dir, check=True, capture_output=True, text=True)
+
+with tempfile.TemporaryDirectory() as tmp_str:
+    tmp = Path(tmp_str)
+    ctl.APP_DATA_DIR = tmp
+    ctl.WATCHDOG_DIR = tmp / "watchdog"
+    ctl.STATE_FILE = ctl.WATCHDOG_DIR / "state.json"
+    ctl.LOCK_FILE = ctl.WATCHDOG_DIR / "state.lock"
+    ctl.STATE_LOCK_DIR = ctl.WATCHDOG_DIR / "state.json.lock"
+    ctl.WORKTREES_DIR = ctl.WATCHDOG_DIR / "worktrees"
+    ctl.LOGS_DIR = ctl.WATCHDOG_DIR / "logs"
+    ctl.ENV_CACHE_FILE = ctl.WATCHDOG_DIR / "ls_env.json"
+
+    repo = tmp / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "checkout", "-B", "main")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "T")
+    (repo / "app.py").write_text("x = 1\\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("node_modules/\\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial")
+    sha1 = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    short1 = sha1[:7]
+
+    # 1. Reject Git option injection across revision-accepting functions
+    evil_rev = "--output=/tmp/should_not_exist"
+    assert ctl.get_commit_info(repo, evil_rev) is None
+    assert ctl.is_docs_only_commit(repo, evil_rev) is False
+    assert ctl.queue_commit(repo, evil_rev, dispatch_now=False, force=True) is None
+    assert ctl.apply_fix_branch(repo, evil_rev)["ok"] is False
+    assert not Path("/tmp/should_not_exist").exists()
+
+    # 2. prepare_worktree skips unignored .venv symlink, allows ignored node_modules, and preserves commits when reset=False
+    (repo / "node_modules").mkdir()
+    (repo / "node_modules" / "pkg.js").write_text("// ok\\n", encoding="utf-8")
+    (repo / ".venv").mkdir()
+    (repo / ".venv" / "marker").write_text("unignored\\n", encoding="utf-8")
+    wt_path, fb, _ = ctl.prepare_worktree(repo, sha1, reset=True)
+    assert (wt_path / "node_modules").is_symlink(), "Gitignored node_modules should be symlinked"
+    assert not (wt_path / ".venv").exists(), "Unignored .venv must NOT be symlinked into worktree"
+
+    _git(wt_path, "config", "user.email", "t@example.com")
+    _git(wt_path, "config", "user.name", "T")
+    (wt_path / "app.py").write_text("x = 2\\n", encoding="utf-8")
+    _git(wt_path, "add", "app.py")
+    _git(wt_path, "commit", "-m", "fix: in worktree [auto-review]")
+    wt_head_before = _git(wt_path, "rev-parse", "HEAD").stdout.strip()
+    ctl.prepare_worktree(repo, sha1, reset=False)
+    assert _git(wt_path, "rev-parse", "HEAD").stdout.strip() == wt_head_before, "prepare_worktree(reset=False) must preserve existing fix commits"
+
+    # 3. apply_fix_branch safety guards
+    # 3a. Dirty tracked file blocks apply
+    (repo / "app.py").write_text("dirty = True\\n", encoding="utf-8")
+    dirty_res = ctl.apply_fix_branch(repo, sha1)
+    assert dirty_res["ok"] is False and "uncommitted" in dirty_res["error"].lower()
+    _git(repo, "checkout", "--", "app.py")
+
+    # 3b. Detached HEAD blocks apply
+    _git(repo, "checkout", "--detach", sha1)
+    det_res = ctl.apply_fix_branch(repo, sha1)
+    assert det_res["ok"] is False and "detached" in det_res["error"].lower()
+    _git(repo, "checkout", "main")
+
+    # 3c. In-progress CHERRY_PICK_HEAD blocks apply
+    cp_head = repo / ".git" / "CHERRY_PICK_HEAD"
+    cp_head.write_text(sha1 + "\\n", encoding="utf-8")
+    inprog_res = ctl.apply_fix_branch(repo, sha1)
+    assert inprog_res["ok"] is False and "in-progress" in inprog_res["error"].lower()
+    cp_head.unlink()
+
+    # 3d. Untracked file collision blocks apply
+    (wt_path / "new_fix.py").write_text("ok = True\\n", encoding="utf-8")
+    _git(wt_path, "add", "new_fix.py")
+    _git(wt_path, "commit", "-m", "fix: add new_fix.py [auto-review]")
+    (repo / "new_fix.py").write_text("user untracked content\\n", encoding="utf-8")
+    coll_res = ctl.apply_fix_branch(repo, sha1)
+    assert coll_res["ok"] is False and "untracked" in coll_res["error"].lower()
+    assert (repo / "new_fix.py").read_text(encoding="utf-8") == "user untracked content\\n"
+    (repo / "new_fix.py").unlink()
+
+    # 3e. Apply cleanly, then move main ahead with another commit and verify _is_fix_branch_applied via git cherry
+    (repo / "other.py").write_text("other = 1\\n", encoding="utf-8")
+    _git(repo, "add", "other.py")
+    _git(repo, "commit", "-m", "unrelated main commit")
+    main_before = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _git(repo, "cherry-pick", f"{sha1}..{fb}")
+    assert ctl._is_fix_branch_applied(repo, sha1, fb) is True, "_is_fix_branch_applied must detect cherry-picked fix commits"
+
+    # 3f. Stale/non-ancestor fix branch must be rejected
+    _git(repo, "checkout", "-b", f"fix/watchdog-{main_before[:7]}", sha1)
+    _git(repo, "checkout", "main")
+    stale_res = ctl.apply_fix_branch(repo, main_before)
+    assert stale_res["ok"] is False and "not based on commit" in stale_res["error"].lower()
+
+    # 4. complete_job rejects FIXED_ON_BRANCH when 0 commits exist on branch
+    (repo / "app.py").write_text("x = 10\\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "feat: next commit")
+    sha2 = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    ctl.queue_commit(repo, sha2, dispatch_now=False, force=True)
+    comp_res = ctl.complete_job(repo, sha2, "FIXED_ON_BRANCH", "claimed fix", bugs_count=1, fixes_committed=True)
+    assert comp_res["verdict"] == "NEEDS_ATTENTION", f"Expected downgrade when 0 commits exist: {comp_res}"
+    assert comp_res["fixes_committed"] is False
+    assert comp_res["fix_branch"] is None
+
+print("GIT_FIX_SAFETY_OK")
+      `,
+    ], { encoding: 'utf8', env: { ...process.env, WATCHDOG_DISABLE_AGENTAPI: '1', PYTHONDONTWRITEBYTECODE: '1' } });
+    assert.ok(pyOut.includes('GIT_FIX_SAFETY_OK'));
+  });
+
+  // =========================================================================
+  // 9. State Recovery, Read-Only SQLite, Brain Traversal, & Next Steps Engine
+  // =========================================================================
+  await runTest('scripts/watchdog_ctl.py: state recovery, read-only SQLite, brain confinement, Next Steps resilience', async () => {
+    const pyOut = execFileSync('python3', [
+      '-c',
+      `
+import sys, os, json, sqlite3, subprocess, tempfile
+from pathlib import Path
+
+sys.path.insert(0, ${JSON.stringify(rootDir)})
+import scripts.watchdog_ctl as ctl
+
+def _git(repo_dir, *args):
+    return subprocess.run(["git", *args], cwd=repo_dir, check=True, capture_output=True, text=True)
+
+with tempfile.TemporaryDirectory() as tmp_str:
+    tmp = Path(tmp_str)
+    ctl.APP_DATA_DIR = tmp
+    ctl.WATCHDOG_DIR = tmp / "watchdog"
+    ctl.STATE_FILE = ctl.WATCHDOG_DIR / "state.json"
+    ctl.LOCK_FILE = ctl.WATCHDOG_DIR / "state.lock"
+    ctl.STATE_LOCK_DIR = ctl.WATCHDOG_DIR / "state.json.lock"
+    ctl.WORKTREES_DIR = ctl.WATCHDOG_DIR / "worktrees"
+    ctl.LOGS_DIR = ctl.WATCHDOG_DIR / "logs"
+    ctl.ENV_CACHE_FILE = ctl.WATCHDOG_DIR / "ls_env.json"
+    ctl.WATCHDOG_DIR.mkdir(parents=True, exist_ok=True)
+
+    # 1. Corrupt state.json backup & recovery + schema sanitization
+    ctl.STATE_FILE.write_text("{corrupt json", encoding="utf-8")
+    recovered = ctl.load_state()
+    assert isinstance(recovered["jobs"], list) and isinstance(recovered["repos"], dict)
+    backups = list(ctl.WATCHDOG_DIR.glob("state.json.corrupt.*"))
+    assert len(backups) == 1, f"Expected corrupt state backup, found {backups}"
+
+    ctl.STATE_FILE.write_text(json.dumps({"repos": "bad", "jobs": ["not-a-dict", {"id": "ok"}]}), encoding="utf-8")
+    sanitized = ctl.load_state()
+    assert sanitized["repos"] == {}
+    assert sanitized["jobs"] == [{"id": "ok"}]
+
+    # 2. Brain path traversal guard & secret redaction in transcripts
+    brain = tmp / "brain"
+    outside_secret = tmp / "outside_secret.jsonl"
+    outside_secret.write_text(json.dumps({"type": "USER_INPUT", "content": "LEAKED"}) + "\\n", encoding="utf-8")
+    conv_dir = brain / "conv-safe-1" / ".system_generated" / "logs"
+    conv_dir.mkdir(parents=True)
+    (conv_dir / "transcript.jsonl").write_text(
+        json.dumps({"type": "USER_INPUT", "content": "Fix auth using key sk-abcdefghijklmnopqrstuvwxyz123456 and Bearer secretTokenValue12345"}) + "\\n",
+        encoding="utf-8",
+    )
+    old_brain = ctl.BRAIN_DIR
+    ctl.BRAIN_DIR = brain
+    try:
+        assert ctl._resolve_brain_conv_dir("../outside_secret") is None
+        assert ctl.get_conversation_user_requests("../outside_secret") == []
+        assert ctl.is_conversation_active("../../etc") is False
+        reqs = ctl.get_conversation_user_requests("conv-safe-1")
+        assert len(reqs) == 1
+        assert "sk-abcdefghijklmnopqrstuvwxyz" not in reqs[0]
+        assert "secretTokenValue12345" not in reqs[0]
+        assert "[REDACTED]" in reqs[0]
+    finally:
+        ctl.BRAIN_DIR = old_brain
+
+    # 3. Logic-only repository still yields exactly 4 proposals + synthesis mutex + malformed proposals.json recovery
+    logic_repo = tmp / "logic_repo"
+    (logic_repo / "lib").mkdir(parents=True)
+    (logic_repo / "lib" / "core.py").write_text("def add(a, b):\\n    return a + b\\n", encoding="utf-8")
+    _git(logic_repo, "init")
+    _git(logic_repo, "checkout", "-B", "main")
+    _git(logic_repo, "config", "user.email", "t@example.com")
+    _git(logic_repo, "config", "user.name", "T")
+    _git(logic_repo, "add", ".")
+    _git(logic_repo, "commit", "-m", "init core")
+
+    ns_res = ctl.synthesize_next_steps(logic_repo, force=True)
+    assert len(ns_res.get("proposals", [])) == 4, f"Logic-only repo must produce 4 proposals: {len(ns_res.get('proposals', []))}"
+
+    ns_dir = logic_repo / ".antigravity" / "next_steps"
+    ctl.atomic_write_json(ns_dir / "synthesis_state.json", {
+        "status": "synthesizing",
+        "startedAt": ctl.now_iso(),
+        "baselineProposalsMtime": (ns_dir / "proposals.json").stat().st_mtime,
+        "commitSha": "a" * 40,
+        "shortSha": "aaaaaaa",
+    })
+    mutex_res = ctl.dispatch_synthesis_agent(logic_repo)
+    assert mutex_res.get("alreadyRunning") is True, f"Expected alreadyRunning mutex, got {mutex_res}"
+
+    # Malformed proposals.json when synthesizer is stopped transitions cleanly to failed
+    (ns_dir / "proposals.json").write_text("{broken json", encoding="utf-8")
+    ctl.atomic_write_json(ns_dir / "synthesis_state.json", {
+        "status": "synthesizing",
+        "startedAt": "2020-01-01T00:00:00+00:00",
+        "conversationId": "missing-conv",
+    })
+    chk_bad = ctl.check_synthesis_status(logic_repo)
+    assert chk_bad["synthesizing"] is False
+    assert chk_bad["status"] == "failed"
+
+    # 4. Read-only SQLite handling (missing table / existing DB)
+    db_file = tmp / "conv.db"
+    sqlite3.connect(str(db_file)).close()
+    old_db = ctl.CONVERSATION_SUMMARIES_DB
+    ctl.CONVERSATION_SUMMARIES_DB = db_file
+    try:
+        assert ctl.get_project_conversations(logic_repo) == []
+    finally:
+        ctl.CONVERSATION_SUMMARIES_DB = old_db
+
+print("STATE_AND_NS_OK")
+      `,
+    ], { encoding: 'utf8', env: { ...process.env, WATCHDOG_DISABLE_AGENTAPI: '1', PYTHONDONTWRITEBYTECODE: '1' } });
+    assert.ok(pyOut.includes('STATE_AND_NS_OK'));
+  });
+
+  // =========================================================================
+  // 10. Sidecar Native vs Standalone Mode (Preload Preservation)
+  // =========================================================================
+  await runTest('sidecars/panel/main.mjs: native mode preserves /preload.js while standalone mode inlines fallback', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wd-native-'));
+    const fakeSdkDir = path.join(tmpRoot, 'node_modules', 'sidecar_sdk');
+    const appData = path.join(tmpRoot, 'appdata');
+    fs.mkdirSync(fakeSdkDir, { recursive: true });
+    fs.mkdirSync(appData, { recursive: true });
+
+    fs.writeFileSync(path.join(fakeSdkDir, 'package.json'), JSON.stringify({ name: 'sidecar_sdk', type: 'module', main: 'index.mjs' }));
+    fs.writeFileSync(path.join(tmpRoot, 'hooks.mjs'), `
+      export async function resolve(spec, ctx, next) {
+        if (spec === 'sidecar_sdk') return { url: ${JSON.stringify(pathToFileURL(path.join(fakeSdkDir, 'index.mjs')).href)}, shortCircuit: true };
+        return next(spec, ctx);
+      }
+    `);
+    fs.writeFileSync(path.join(tmpRoot, 'register.mjs'), `import { register } from 'node:module';\nregister(${JSON.stringify(pathToFileURL(path.join(tmpRoot, 'hooks.mjs')).href)});\n`);
+    fs.writeFileSync(path.join(fakeSdkDir, 'index.mjs'), `
+      export class Response {
+        constructor(body, opts = {}) { this.body = body; this.contentType = opts.contentType || 'text/plain'; this.status = opts.status || 200; this.headers = opts.headers; }
+      }
+      export class SidecarApp {
+        constructor() { this.pages = new Map(); this.apis = new Map(); }
+        page(p, h) { this.pages.set(p, h); }
+        api(p, h, m = 'POST') { if (!this.apis.has(p)) this.apis.set(p, new Map()); this.apis.get(p).set(m, h); }
+        async run() {
+          const html = await this.pages.get('/')();
+          const hasPreloadRoute = this.apis.has('/preload.js') || this.pages.has('/preload.js');
+          console.log(JSON.stringify({
+            hasNativePreloadTag: html.includes('<script src="/preload.js"></script>'),
+            hasFallbackGuard: html.includes('if (!window.sidecar)'),
+            overrodePreloadRoute: hasPreloadRoute,
+          }));
+          process.exit(0);
+        }
+      }
+    `);
+
+    try {
+      const out = execFileSync(process.execPath, ['--import', pathToFileURL(path.join(tmpRoot, 'register.mjs')).href, path.join(rootDir, 'sidecars/panel/main.mjs')], {
+        cwd: tmpRoot,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          ANTIGRAVITY_SIDECAR_WEB_PORT: '19999',
+          ANTIGRAVITY_APP_DATA_DIR: appData,
+          NODE_PATH: path.join(tmpRoot, 'node_modules'),
+          PYTHONDONTWRITEBYTECODE: '1',
+        },
+      });
+      const parsed = JSON.parse(out.trim());
+      assert.equal(parsed.hasNativePreloadTag, true, 'Native mode must preserve <script src="/preload.js"></script>');
+      assert.equal(parsed.hasFallbackGuard, true, 'Native mode must include guarded fallback after native preload');
+      assert.equal(parsed.overrodePreloadRoute, false, 'Native mode must NOT register /preload.js route');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  // =========================================================================
+  // 11. Frontend applyFix Double-Click Mutex & Repo-Switch Cleanup
+  // =========================================================================
+  await runTest('sidecars/panel/app.js: applyFix double-click mutex and resetRepoTransientUI cleanup', async () => {
+    const appJsCode = fs.readFileSync(path.join(rootDir, 'sidecars/panel/app.js'), 'utf8');
+    const elements = new Map();
+    const mkEl = (id) => {
+      const el = {
+        id, textContent: '', value: '', title: '', hidden: false, disabled: false,
+        classList: { classes: new Set(), add(c) { this.classes.add(c); }, remove(c) { this.classes.delete(c); }, toggle(c, v) { if (v) this.classes.add(c); else this.classes.delete(c); } },
+        dataset: {}, style: { setProperty() {} }, setAttribute() {}, getAttribute: () => '', removeAttribute() {},
+        querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, innerHTML: '',
+      };
+      elements.set(id, el);
+      return el;
+    };
+    for (const id of ['report-card', 'ns-goal-edit-form', 'ns-goal-view', 'plan-modal', 'toast']) mkEl(id);
+
+    let applyCalls = 0;
+    let resolveApply;
+    const sandbox = {
+      window: null,
+      document: {
+        getElementById: (id) => elements.get(id) || mkEl(id),
+        addEventListener() {},
+        documentElement: mkEl('html'),
+        hidden: false,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      },
+      location: { href: 'http://127.0.0.1:9999/?token=t', search: '?token=t' },
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      URLSearchParams, setTimeout, clearTimeout, Promise, Date, JSON, Math, Number, String, Boolean, Array, Set, Map,
+      addEventListener() {}, removeEventListener() {},
+      getComputedStyle: () => ({ getPropertyValue: () => '#0b0f19' }),
+      matchMedia: () => ({ matches: false }),
+      console: { log() {}, warn() {}, error() {} },
+      sidecar: {
+        getWorkspaceUris: async () => [],
+        fetch: async (url) => {
+          if (url.includes('/api/apply-fix')) {
+            applyCalls++;
+            return await new Promise((res) => { resolveApply = res; });
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, activeRepos: [], jobs: [] }) };
+        },
+      },
+    };
+    sandbox.window = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(appJsCode, sandbox);
+
+    const btn = mkEl('apply-btn');
+    const p1 = sandbox.applyFix('/tmp/repo', 'abc1234', btn);
+    const p2 = sandbox.applyFix('/tmp/repo', 'abc1234', btn);
+    assert.equal(applyCalls, 1, 'Concurrent applyFix calls must be blocked by mutex');
+    assert.equal(btn.disabled, true, 'Trigger button must be disabled while applyFix is in-flight');
+    resolveApply({ ok: true, status: 200, json: async () => ({ ok: true, branch: 'main', message: 'Applied' }) });
+    await Promise.all([p1, p2]);
+    assert.equal(btn.disabled, false, 'Trigger button must be re-enabled after applyFix settles');
+
+    elements.get('report-card').hidden = false;
+    elements.get('ns-goal-edit-form').hidden = false;
+    elements.get('ns-goal-view').hidden = true;
+    elements.get('plan-modal').hidden = false;
+    sandbox.resetRepoTransientUI();
+    assert.equal(elements.get('report-card').hidden, true);
+    assert.equal(elements.get('ns-goal-edit-form').hidden, true);
+    assert.equal(elements.get('ns-goal-view').hidden, false);
+    assert.equal(elements.get('plan-modal').hidden, true);
   });
 
   // =========================================================================

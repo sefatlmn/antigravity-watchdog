@@ -9,6 +9,5 @@
     "Check the latest Watchdog audit report and apply confirmed bug fixes",
     "Audit the current app visually at desktop and mobile viewports with Playwright"
   ],
-  "license": "Apache-2.0",
   "repository": "https://github.com/sefatlmn/antigravity-watchdog"
 }

@@ -47,9 +47,21 @@ type Repo = {
   proposals?: Proposal[]
   executions?: Record<string, { status?: string; summary?: string; startedAt?: string }>
   synthesizing?: boolean
+  recentCommits?: Commit[]
+  fixBranches?: string[]
+  reports?: unknown[]
+  synthesis_status?: string
+  synthesis_error?: string | null
 }
 
-type Dashboard = { activeRepos: Repo[]; jobs: Job[]; error?: string }
+type Dashboard = {
+  ok?: boolean
+  auto_dispatch?: boolean
+  skip_docs_only?: boolean
+  activeRepos: Repo[]
+  jobs: Job[]
+  error?: string
+}
 
 declare module 'sidecar_sdk' {
   export class Response {
@@ -64,6 +76,7 @@ declare module 'sidecar_sdk' {
   }
 
   export class SidecarApp {
+    config?: Record<string, any>;
     page(path: string, handler: (req?: any) => string | Response | Promise<string | Response>): void;
     api(path: string, handler: (data: any, req?: any) => any, method?: string): void;
     run(): Promise<any>;

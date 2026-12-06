@@ -3,11 +3,16 @@
 // subset main.mjs uses: page(), api(), run() and Response. Agent API calls are
 // Antigravity-only and are not provided here.
 
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 
 const BIND_HOST = '127.0.0.1';
 const LOOPBACK_HOST_RE = /^(?:127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}|localhost|\[::1\])(?::\d+)?$/i;
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+};
 
 export class Response {
   /**
@@ -25,10 +30,19 @@ export class Response {
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 
 export class SidecarApp {
+  config = {};
   #pages = new Map();
   #apis = new Map();
   #token = process.env.WATCHDOG_PANEL_TOKEN || randomBytes(16).toString('hex');
   #port = Number(process.env.WATCHDOG_PANEL_PORT || 0);
+
+  #matchesToken(candidate) {
+    if (typeof candidate !== 'string' || !candidate) return false;
+    const a = Buffer.from(candidate);
+    const b = Buffer.from(this.#token);
+    if (a.length !== b.length) return false;
+    return timingSafeEqual(a, b);
+  }
 
   page(path, handler) { this.#pages.set(path, handler); }
 
@@ -38,7 +52,9 @@ export class SidecarApp {
   }
 
   run() {
+    let boundPort = this.#port;
     const server = createServer(async (req, res) => {
+      req.on('error', () => {});
       try {
         const url = new URL(req.url || '/', `http://${BIND_HOST}`);
         const cookieHeader = req.headers.cookie || '';
@@ -70,20 +86,21 @@ export class SidecarApp {
       }
 
       const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-      if (secFetchSite === 'cross-site') {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
+      if (secFetchSite === 'cross-site' || secFetchSite === 'same-site') {
+        res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'forbidden: cross-origin access denied' }));
         return;
       }
       const originHeader = req.headers.origin;
       if (originHeader) {
-        let isOriginLoopback = false;
+        let isOriginAllowed = false;
         try {
           const originUrl = new URL(originHeader);
-          isOriginLoopback = LOOPBACK_HOST_RE.test(originUrl.host);
+          const originPort = Number(originUrl.port || (originUrl.protocol === 'https:' ? 443 : 80));
+          isOriginAllowed = LOOPBACK_HOST_RE.test(originUrl.host) && (!boundPort || originPort === boundPort);
         } catch {}
-        if (!isOriginLoopback) {
-          res.writeHead(403, { 'Content-Type': 'application/json' });
+        if (!isOriginAllowed) {
+          res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'forbidden: cross-origin access denied' }));
           return;
         }
@@ -97,8 +114,8 @@ export class SidecarApp {
       ].includes(url.pathname);
 
       // Like the real SDK, non-GET mutating calls need the token; reads and status queries are open on loopback.
-      if (!isSafeEndpoint && !candidates.includes(this.#token)) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
+      if (!isSafeEndpoint && !candidates.some((c) => this.#matchesToken(c))) {
+        res.writeHead(401, { ...SECURITY_HEADERS, 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'unauthorized' }));
         return;
       }
@@ -108,6 +125,7 @@ export class SidecarApp {
         const cookieHeaderVal = `sidecar_token=${this.#token}; Path=/; HttpOnly; SameSite=Strict`;
         if (content instanceof Response) {
           res.writeHead(content.status || 200, {
+            ...SECURITY_HEADERS,
             'Content-Type': content.contentType,
             'Set-Cookie': cookieHeaderVal,
             ...content.headers
@@ -116,6 +134,7 @@ export class SidecarApp {
           return;
         }
         res.writeHead(200, {
+          ...SECURITY_HEADERS,
           'Content-Type': url.pathname.endsWith('.js') ? 'application/javascript' : 'text/html',
           'Set-Cookie': cookieHeaderVal,
         });
@@ -125,13 +144,13 @@ export class SidecarApp {
 
       const methods = this.#apis.get(url.pathname);
       if (!methods) {
-        res.writeHead(404);
+        res.writeHead(404, SECURITY_HEADERS);
         res.end('Not found');
         return;
       }
       const handler = methods.get(req.method);
       if (!handler) {
-        res.writeHead(405, { 'Content-Type': 'application/json' });
+        res.writeHead(405, { ...SECURITY_HEADERS, 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Method Not Allowed' }));
         return;
       }
@@ -183,11 +202,20 @@ export class SidecarApp {
             }
             const result = await handler(data, req);
             if (result instanceof Response) {
-              res.writeHead(result.status || 200, { 'Content-Type': result.contentType, ...result.headers });
+              res.writeHead(result.status || 200, {
+                ...SECURITY_HEADERS,
+                'Cache-Control': 'no-store',
+                'Content-Type': result.contentType,
+                ...result.headers,
+              });
               res.end(result.body);
               return;
             }
-            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.writeHead(200, {
+              ...SECURITY_HEADERS,
+              'Cache-Control': 'no-store',
+              'Content-Type': 'application/json',
+            });
             res.end(JSON.stringify(result));
           } catch (err) {
             if (!res.headersSent) {
@@ -208,6 +236,7 @@ export class SidecarApp {
       server.listen(this.#port, BIND_HOST, () => {
         const addr = server.address();
         const port = typeof addr === 'object' && addr ? addr.port : 0;
+        boundPort = port;
         // The line a person opens in a browser to reach the panel.
         console.log(`WATCHDOG_PANEL_URL=http://${BIND_HOST}:${port}/?token=${this.#token}`);
         resolve(server);

@@ -129,6 +129,12 @@
   --card-action-radius: 5px;
 }
 
+/* Dark Theme Mode Explicit Color Scheme */
+[data-theme="dark"],
+.theme-dark {
+  color-scheme: dark;
+}
+
 /* Light Theme Mode Defaults */
 [data-theme="light"],
 .theme-light {
@@ -743,12 +749,12 @@ body {
   font-weight: var(--weight-semibold);
   letter-spacing: 0.01em;
   border-radius: 6px;
-  box-shadow: 0 1px 3px rgba(37, 99, 235, 0.25);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--primary) 25%, transparent);
 }
 
 .primary-btn:hover:not(:disabled) {
   background: var(--primary-hover, #1d4ed8);
-  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.35);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--primary) 35%, transparent);
 }
 
 .primary-btn:active:not(:disabled) {
@@ -797,13 +803,13 @@ body {
   border: 1px solid var(--accent-border, rgba(56, 189, 248, 0.35));
   color: var(--accent);
   font-weight: var(--weight-semibold);
-  box-shadow: 0 1px 3px rgba(56, 189, 248, 0.2);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .primary-btn.accent-btn:hover:not(:disabled) {
   background: var(--accent-hover, rgba(56, 189, 248, 0.28));
-  border-color: rgba(56, 189, 248, 0.55);
-  box-shadow: 0 2px 8px rgba(56, 189, 248, 0.3);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 .primary-btn.accent-btn:active:not(:disabled) {
@@ -1109,7 +1115,8 @@ body {
   flex-shrink: 0;
 }
 
-.applied-badge.warn {
+.applied-badge.warn,
+.applied-badge.warn-pill {
   color: var(--warning, #f59e0b);
   background: var(--warning-bg, rgba(245, 158, 11, 0.12));
   border-color: var(--warning-border, rgba(245, 158, 11, 0.25));
@@ -2013,10 +2020,23 @@ body {
 .markdown-rendered blockquote {
   margin: 10px 0;
   padding: 8px 12px;
-  border: 1px solid rgba(59, 130, 246, 0.25);
-  background: rgba(59, 130, 246, 0.08);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-bg);
   border-radius: var(--radius-md, 6px);
   color: var(--text-muted, var(--muted-foreground, #94a3b8));
+}
+
+.markdown-rendered blockquote p:last-child {
+  margin-bottom: 0;
+}
+
+.markdown-rendered .md-alert-title {
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  text-transform: uppercase;
+  letter-spacing: var(--tracking-wide);
+  color: var(--accent);
+  margin-bottom: 4px;
 }
 
 .markdown-rendered a {
