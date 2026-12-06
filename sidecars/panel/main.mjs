@@ -259,8 +259,10 @@ if (!window.sidecar) {
 }
 `;
 
+const readPanelScript = () => `${readLocal('view-model.js').replace(/^export\s+/gm, '')}\n${readLocal('app.js')}`;
+
 function renderIndexHtml() {
-  const assetFiles = ['index.html', 'styles.css', 'app.js'];
+  const assetFiles = ['index.html', 'styles.css', 'view-model.js', 'app.js'];
   const mtimeKey = `${isStandaloneMode ? 'standalone' : 'native'}:` + assetFiles
     .map((f) => {
       try {
@@ -289,7 +291,7 @@ function renderIndexHtml() {
     );
   } catch {}
   try {
-    const js = readLocal('app.js');
+    const js = readPanelScript();
     html = html.replace(
       /<script(?:\s+type="module")?\s+src="\/app\.js[^"]*"><\/script>/,
       () => `<script>\n${js}\n</script>`
@@ -301,8 +303,7 @@ function renderIndexHtml() {
 }
 
 app.page('/', () => renderIndexHtml());
-app.page('/app.js', () => readLocal('app.js'));
-app.page('/view-model.js', () => readLocal('view-model.js'));
+app.page('/app.js', () => readPanelScript());
 if (isStandaloneMode) {
   app.api('/preload.js', () => new Response(STANDALONE_PRELOAD_JS, { contentType: 'application/javascript' }), 'GET');
   app.page('/preload.js', () => new Response(STANDALONE_PRELOAD_JS, { contentType: 'application/javascript' }));
@@ -369,17 +370,13 @@ function getGitBin() {
   return 'git';
 }
 
-async function runPythonCtl(args, hostOverride = '') {
+async function runPythonCtl(args) {
   const candidates = resolvedPythonBin
     ? [resolvedPythonBin]
     : [process.env.PYTHON_BIN, '/opt/homebrew/bin/python3', '/usr/local/bin/python3', '/usr/bin/python3', 'python3', 'python'].filter(Boolean);
-  const effectiveHost = String(hostOverride || process.env.WATCHDOG_HOST || 'antigravity').trim();
   const fullArgs = [WATCHDOG_CTL_SCRIPT, ...args];
   if (!fullArgs.includes('--json')) {
     fullArgs.push('--json');
-  }
-  if (effectiveHost && !fullArgs.includes('--host')) {
-    fullArgs.push('--host', effectiveHost);
   }
   const childEnv = {
     ...process.env,
@@ -387,7 +384,6 @@ async function runPythonCtl(args, hostOverride = '') {
     ANTIGRAVITY_APP_DATA_DIR: APP_DATA_DIR,
     PYTHONDONTWRITEBYTECODE: '1',
     TERM: 'dumb',
-    WATCHDOG_HOST: effectiveHost,
   };
   let lastErr = null;
   for (const bin of candidates) {
@@ -439,15 +435,19 @@ async function runGit(repoPath, args) {
   }
 }
 
+function defaultState() {
+  return {
+    auto_dispatch: true,
+    skip_docs_only: true,
+    repos: {},
+    jobs: [],
+  };
+}
+
 function loadState() {
   mkdirSync(WATCHDOG_DIR, { recursive: true });
   if (!existsSync(STATE_FILE)) {
-    return {
-      auto_dispatch: true,
-      skip_docs_only: true,
-      repos: {},
-      jobs: [],
-    };
+    return defaultState();
   }
   let state = null;
   for (let r = 0; r < 5; r++) {
@@ -464,12 +464,7 @@ function loadState() {
     syncSleep(15);
   }
   if (!state || typeof state !== 'object' || Array.isArray(state)) {
-    state = {
-      auto_dispatch: true,
-      skip_docs_only: true,
-      repos: {},
-      jobs: [],
-    };
+    state = defaultState();
   }
   if (!state.repos || typeof state.repos !== 'object' || Array.isArray(state.repos)) {
     state.repos = {};
@@ -481,7 +476,53 @@ function loadState() {
 }
 
 // All job / execution / synthesis state transitions live in watchdog_ctl.py. The panel only
-// asks it to reconcile (throttled, one run at a time) and then reads the files it wrote.
+// asks it to reconcile when state files indicate active work, then reads the files it wrote.
+function needsJobReconcile(state) {
+  if (Array.isArray(state?.active_watchdog_conversations) && state.active_watchdog_conversations.length > 0) {
+    return true;
+  }
+  for (const j of state?.jobs || []) {
+    if (!j || typeof j !== 'object') continue;
+    const status = String(j.status || 'queued');
+    if (['running', 'queued', 'interrupted', 'failed'].includes(status)) {
+      return true;
+    }
+    if (
+      status === 'completed' &&
+      !j.fixes_applied &&
+      ((!j.fixes_committed && (j.verdict === 'FIXED_ON_BRANCH' || j.fix_branch)) ||
+        String(j.summary || '').toLowerCase().includes('in progress'))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function needsExecutionReconcile(execFile) {
+  if (!existsSync(execFile)) return false;
+  try {
+    const eData = JSON.parse(readFileSync(execFile, 'utf8'));
+    const execs = eData?.executions || eData || {};
+    if (!execs || typeof execs !== 'object') return false;
+    return Object.values(execs).some(
+      (item) => item && typeof item === 'object' && (item.status === 'running' || item.status === 'queued')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function needsSynthesisReconcile(synthFile) {
+  if (!existsSync(synthFile)) return false;
+  try {
+    const sData = JSON.parse(readFileSync(synthFile, 'utf8'));
+    return sData?.status === 'synthesizing';
+  } catch {
+    return false;
+  }
+}
+
 const RECONCILE_MIN_INTERVAL_MS = 4000;
 let reconcileInFlight = null;
 let lastReconcileAt = 0;
@@ -490,17 +531,21 @@ async function reconcileViaPython(repoPaths = [], { force = false } = {}) {
   if (!force && Date.now() - lastReconcileAt < RECONCILE_MIN_INTERVAL_MS) return null;
   reconcileInFlight = (async () => {
     try {
-      const jobs = [runPythonCtl(['reconcile-jobs'])];
+      const jobs = [];
+      if (force || needsJobReconcile(loadState())) {
+        jobs.push(runPythonCtl(['reconcile-jobs']));
+      }
       const uniqueRepos = [...new Set((repoPaths || []).filter((r) => r && existsSync(r)))].slice(0, 5);
       for (const repo of uniqueRepos) {
         const nsDir = join(repo, '.antigravity', 'next_steps');
-        if (existsSync(join(nsDir, 'execution_state.json'))) {
+        if (needsExecutionReconcile(join(nsDir, 'execution_state.json'))) {
           jobs.push(runPythonCtl(['reconcile-executions', '--repo', repo]));
         }
-        if (existsSync(join(nsDir, 'synthesis_state.json'))) {
+        if (needsSynthesisReconcile(join(nsDir, 'synthesis_state.json'))) {
           jobs.push(runPythonCtl(['check-synthesis', '--repo', repo]));
         }
       }
+      if (jobs.length === 0) return;
       await Promise.allSettled(jobs);
     } finally {
       lastReconcileAt = Date.now();
@@ -577,31 +622,60 @@ function saveStatePatch(patchOrUpdater) {
   }
 
   try {
-    let current = {};
-    for (let r = 0; r < 5; r++) {
-      try {
-        current = loadState();
-        if (current && typeof current === 'object' && Object.keys(current).length > 0) break;
-      } catch {}
-      syncSleep(20);
+    let current = null;
+    if (!existsSync(STATE_FILE)) {
+      current = defaultState();
+    } else {
+      let raw = '';
+      let lastReadErr = null;
+      let lastParseErr = null;
+      for (let r = 0; r < 5; r++) {
+        lastReadErr = null;
+        lastParseErr = null;
+        try {
+          raw = readFileSync(STATE_FILE, 'utf8');
+        } catch (readErr) {
+          lastReadErr = readErr;
+          syncSleep(20);
+          continue;
+        }
+        try {
+          const trimmed = raw.trim();
+          if (!trimmed) {
+            throw new Error('Empty state.json');
+          }
+          const parsed = JSON.parse(trimmed);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('state.json root is not a JSON object');
+          }
+          current = parsed;
+          break;
+        } catch (parseErr) {
+          lastParseErr = parseErr;
+          syncSleep(20);
+        }
+      }
+      if (!current) {
+        if (lastReadErr) {
+          throw lastReadErr;
+        }
+        const corruptBak = join(WATCHDOG_DIR, `state.json.corrupt.${Date.now()}`);
+        writeFileSync(corruptBak, raw, 'utf8');
+        console.warn(`Recovered from corrupted state.json (${lastParseErr?.message || lastParseErr}); backed up to ${corruptBak}`);
+        current = defaultState();
+      }
+    }
+    if (!current.repos || typeof current.repos !== 'object' || Array.isArray(current.repos)) {
+      current.repos = {};
+    }
+    if (!Array.isArray(current.jobs)) {
+      current.jobs = [];
     }
     const next = typeof patchOrUpdater === 'function'
       ? patchOrUpdater(current)
       : { ...current, ...patchOrUpdater };
-    const tmpFile = `${STATE_FILE}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
-    try {
-      writeFileSync(tmpFile, JSON.stringify(next, null, 2), 'utf8');
-      renameSync(tmpFile, STATE_FILE);
-    } catch (writeErr) {
-      try {
-        if (existsSync(tmpFile)) rmSync(tmpFile, { force: true });
-      } catch {}
-      throw writeErr;
-    }
+    atomicWriteJson(STATE_FILE, next);
     return next;
-  } catch (err) {
-    console.error('Failed to save state patch:', err);
-    return typeof patchOrUpdater === 'function' ? {} : patchOrUpdater;
   } finally {
     if (acquired) {
       try { rmSync(lockDir, { recursive: true, force: true }); } catch {}
@@ -666,6 +740,11 @@ function clearGitRootsCache() {
   gitRootsCache.clear();
 }
 
+function isWatchdogWorktreePath(p) {
+  const norm = String(p || '').replace(/\\/g, '/').toLowerCase();
+  return norm.includes('watchdog/worktrees') || norm.includes('.antigravity/worktrees');
+}
+
 async function discoverCandidateGitRoots(uriOrPath) {
   if (!uriOrPath) return [];
   const fsPath = normalizeFsPath(uriOrPath);
@@ -682,7 +761,12 @@ async function discoverCandidateGitRoots(uriOrPath) {
   }
 
   const resolvedDir = resolve(dir);
-  if (getRealPath(resolvedDir) === HOME_REAL || resolvedDir === '/' || /^[a-zA-Z]:[/\\]*$/.test(resolvedDir)) {
+  if (
+    getRealPath(resolvedDir) === HOME_REAL ||
+    resolvedDir === '/' ||
+    /^[a-zA-Z]:[/\\]*$/.test(resolvedDir) ||
+    isWatchdogWorktreePath(resolvedDir)
+  ) {
     return [];
   }
   const cached = gitRootsCache.get(resolvedDir);
@@ -696,7 +780,7 @@ async function discoverCandidateGitRoots(uriOrPath) {
   const directRoot = await runGit(dir, ['rev-parse', '--show-toplevel']);
   if (directRoot) {
     const resolved = resolve(directRoot);
-    if (getRealPath(resolved) !== HOME_REAL && !resolved.includes('watchdog/worktrees') && !resolved.includes('.antigravity/worktrees')) {
+    if (getRealPath(resolved) !== HOME_REAL && !isWatchdogWorktreePath(resolved)) {
       candidates.push(resolved);
       seen.add(resolved);
       if (resolved === resolvedDir) {
@@ -720,7 +804,7 @@ async function discoverCandidateGitRoots(uriOrPath) {
         const childPath = join(dirPath, entry.name);
         if (existsSync(join(childPath, '.git'))) {
           const resolved = resolve(childPath);
-          if (!seen.has(resolved) && !resolved.includes('watchdog/worktrees') && !resolved.includes('.antigravity/worktrees')) {
+          if (!seen.has(resolved) && !isWatchdogWorktreePath(resolved)) {
             seen.add(resolved);
             candidates.push(resolved);
           }
@@ -1210,25 +1294,11 @@ app.api('/api/git-state', handleGitState, 'GET');
 app.api('/api/git_state', handleGitState);
 app.api('/api/git_state', handleGitState, 'GET');
 
-// POST /api/settings { auto_dispatch?, skip_docs_only? }
-app.api('/api/settings', (data) => {
-  const patch = {};
-  if (typeof data.auto_dispatch === 'boolean') patch.auto_dispatch = data.auto_dispatch;
-  if (typeof data.skip_docs_only === 'boolean') patch.skip_docs_only = data.skip_docs_only;
-  const updated = saveStatePatch(patch);
-  return {
-    ok: true,
-    auto_dispatch: updated.auto_dispatch !== false,
-    skip_docs_only: updated.skip_docs_only !== false,
-  };
-});
-
-// POST /api/trigger { repoPath, sha, comment?, host? }
+// POST /api/trigger { repoPath, sha, comment? }
 app.api('/api/trigger', async (data) => {
   const repoPath = String(data?.repoPath || '').trim();
   const sha = String(data?.sha || 'YOUNGEST').trim();
   const comment = String(data?.comment || '').trim();
-  const host = String(data?.host || '').trim();
   if (!repoPath) {
     return new Response(JSON.stringify({ error: 'Missing repoPath' }), {
       status: 400,
@@ -1252,7 +1322,17 @@ app.api('/api/trigger', async (data) => {
 
   if (running) {
     if (comment) {
-      await runPythonCtl(['send-comment', '--repo', repoPath, '--comment', comment, '--job-id', running.id || ''], host);
+      const sendRes = await runPythonCtl(['send-comment', '--repo', repoPath, '--comment', comment, '--job-id', running.id || '']);
+      if (!sendRes?.ok) {
+        return {
+          ok: false,
+          alreadyRunning: true,
+          commentSent: false,
+          job: running,
+          shortSha: running.short_sha || '',
+          error: sendRes?.error || 'Could not forward comment to in-progress audit.',
+        };
+      }
       return {
         ok: true,
         alreadyRunning: true,
@@ -1274,7 +1354,7 @@ app.api('/api/trigger', async (data) => {
   if (comment) {
     ctlArgs.push('--comment', comment);
   }
-  const result = await runPythonCtl(ctlArgs, host);
+  const result = await runPythonCtl(ctlArgs);
   return result;
 });
 
@@ -1305,21 +1385,19 @@ app.api('/api/mark-running', (data) => {
   return { ok: true };
 });
 
-// POST /api/dispatch { jobId?, host? }
+// POST /api/dispatch { jobId? }
 app.api('/api/dispatch', async (data) => {
   const jobId = data?.jobId ? String(data.jobId).trim() : '';
-  const host = String(data?.host || '').trim();
   const args = ['dispatch'];
   if (jobId) args.push('--job-id', jobId);
-  return await runPythonCtl(args, host);
+  return await runPythonCtl(args);
 });
 
-// POST /api/continue-audit { jobId?, repoPath?, sha?, host? }
+// POST /api/continue-audit { jobId?, repoPath?, sha? }
 app.api('/api/continue-audit', async (data) => {
   const jobId = String(data?.jobId || '').trim();
   const repoPath = String(data?.repoPath || '').trim();
   const sha = String(data?.sha || '').trim();
-  const host = String(data?.host || '').trim();
   if (sha && !isSafeGitRev(sha)) {
     return new Response(JSON.stringify({ ok: false, error: 'Invalid sha parameter' }), {
       status: 400,
@@ -1332,15 +1410,14 @@ app.api('/api/continue-audit', async (data) => {
   if (repoPath) ctlArgs.push('--repo', repoPath);
   if (sha) ctlArgs.push('--sha', sha);
 
-  return await runPythonCtl(ctlArgs, host);
+  return await runPythonCtl(ctlArgs);
 });
 
-// POST /api/send-comment { repoPath?, comment, jobId?, host? }
+// POST /api/send-comment { repoPath?, comment, jobId? }
 app.api('/api/send-comment', async (data) => {
   const repoPath = String(data?.repoPath || '').trim();
   const comment = String(data?.comment || '').trim();
   const jobId = String(data?.jobId || '').trim();
-  const host = String(data?.host || '').trim();
 
   if (!comment) {
     return new Response(JSON.stringify({ error: 'Missing comment' }), {
@@ -1353,13 +1430,14 @@ app.api('/api/send-comment', async (data) => {
   if (repoPath) ctlArgs.push('--repo', repoPath);
   if (jobId) ctlArgs.push('--job-id', jobId);
 
-  return await runPythonCtl(ctlArgs, host);
+  return await runPythonCtl(ctlArgs);
 });
 
 function isAllowedArtifactPath(filePath) {
   if (!filePath) return false;
   const resolved = resolve(String(filePath).trim());
-  if (!resolved.endsWith('.md') && !resolved.endsWith('.json')) {
+  const lower = resolved.toLowerCase();
+  if (!lower.endsWith('.md') && !lower.endsWith('.json')) {
     return false;
   }
   const baseName = resolved.split(/[\\/]/).pop()?.toLowerCase() || '';
@@ -1368,6 +1446,12 @@ function isAllowedArtifactPath(filePath) {
     baseName === 'state.json' ||
     baseName.startsWith('state.json.') ||
     baseName === 'state.lock'
+  ) {
+    return false;
+  }
+  if (
+    isPathInside(join(WATCHDOG_DIR, 'worktrees'), resolved) ||
+    isPathInside(join(WATCHDOG_DIR, 'logs'), resolved)
   ) {
     return false;
   }
@@ -1452,10 +1536,9 @@ app.api('/api/next-steps', async (data) => {
   return await runPythonCtl(['check-synthesis', '--repo', repo]);
 });
 
-// POST /api/next-steps/refresh { repo, host? }
+// POST /api/next-steps/refresh { repo }
 app.api('/api/next-steps/refresh', async (data) => {
   const repo = String(data?.repo || '').trim();
-  const host = String(data?.host || '').trim();
   if (!repo) {
     return new Response(JSON.stringify({ error: 'Missing repo' }), {
       status: 400,
@@ -1463,7 +1546,7 @@ app.api('/api/next-steps/refresh', async (data) => {
     });
   }
   try {
-    return await runPythonCtl(['dispatch-synthesis', '--repo', repo], host);
+    return await runPythonCtl(['dispatch-synthesis', '--repo', repo]);
   } catch (err) {
     const nextStepsDir = join(repo, '.antigravity', 'next_steps');
     const synthStateFile = join(nextStepsDir, 'synthesis_state.json');
@@ -1479,23 +1562,21 @@ app.api('/api/next-steps/refresh', async (data) => {
   }
 });
 
-// POST /api/next-steps/cancel { repo, host? }
+// POST /api/next-steps/cancel { repo }
 app.api('/api/next-steps/cancel', async (data) => {
   const repo = String(data?.repo || '').trim();
-  const host = String(data?.host || '').trim();
   if (!repo) {
     return new Response(JSON.stringify({ error: 'Missing repo' }), {
       status: 400,
       contentType: 'application/json',
     });
   }
-  return await runPythonCtl(['cancel-synthesis', '--repo', repo], host);
+  return await runPythonCtl(['cancel-synthesis', '--repo', repo]);
 });
 
 // POST /api/next-steps/goal { repo, goal?, clear?, refresh? }
 app.api('/api/next-steps/goal', async (data) => {
   const repo = String(data?.repo || '').trim();
-  const host = String(data?.host || '').trim();
   if (!repo) {
     return new Response(JSON.stringify({ error: 'Missing repo' }), {
       status: 400,
@@ -1511,38 +1592,13 @@ app.api('/api/next-steps/goal', async (data) => {
     args.push('--set', String(data.goal).trim());
   }
   try {
-    return await runPythonCtl(args, host);
+    return await runPythonCtl(args);
   } catch (err) {
     return new Response(JSON.stringify({ error: err.message || 'Failed to update goal' }), {
       status: 500,
       contentType: 'application/json',
     });
   }
-});
-
-// POST /api/next-steps/conversations { repo }
-app.api('/api/next-steps/conversations', async (data) => {
-  const repo = String(data?.repo || '').trim();
-  if (!repo) {
-    return new Response(JSON.stringify({ error: 'Missing repo' }), {
-      status: 400,
-      contentType: 'application/json',
-    });
-  }
-  return await runPythonCtl(['conversations', '--repo', repo, '--json']);
-});
-
-// POST /api/next-steps/transcript { conversationId, limit? }
-app.api('/api/next-steps/transcript', async (data) => {
-  const cid = String(data?.conversationId || '').trim();
-  if (!cid) {
-    return new Response(JSON.stringify({ error: 'Missing conversationId' }), {
-      status: 400,
-      contentType: 'application/json',
-    });
-  }
-  const limit = parseInt(data?.limit, 10) || 5;
-  return await runPythonCtl(['transcript', '--conversation-id', cid, '--limit', String(limit)]);
 });
 
 // POST /api/next-steps/plan { repo, planPath?, planFile? }
@@ -1570,11 +1626,10 @@ app.api('/api/next-steps/plan', (data) => {
   }
 });
 
-// POST /api/next-steps/execute { repo, planId, host?, noSpawn? }
+// POST /api/next-steps/execute { repo, planId, noSpawn? }
 app.api('/api/next-steps/execute', async (data) => {
   const repo = String(data?.repo || '').trim();
   const planId = String(data?.planId || '').trim();
-  const host = String(data?.host || '').trim();
   if (!repo || !planId) {
     return new Response(JSON.stringify({ error: 'Missing repo or planId' }), {
       status: 400,
@@ -1585,7 +1640,7 @@ app.api('/api/next-steps/execute', async (data) => {
   if (data?.noSpawn) {
     args.push('--no-spawn');
   }
-  return await runPythonCtl(args, host);
+  return await runPythonCtl(args);
 });
 
 // POST /api/next-steps/cancel-execution { repo, planId }

@@ -30,6 +30,12 @@ function runTest(name, fn) {
 async function main() {
   console.log('Running Watchdog Antigravity Test Suite...\n');
 
+  function loadPanelBundleCode() {
+    const vmCode = fs.readFileSync(path.join(rootDir, 'sidecars/panel/view-model.js'), 'utf8').replace(/^export\s+/gm, '');
+    const appCode = fs.readFileSync(path.join(rootDir, 'sidecars/panel/app.js'), 'utf8');
+    return `${vmCode}\n${appCode}`;
+  }
+
   // =========================================================================
   // 1. View-Model Unit Tests (sidecars/panel/view-model.js)
   // =========================================================================
@@ -111,60 +117,13 @@ async function main() {
     assert.equal(vmodel.pathsOverlap('/work/app', '/work/app/sub'), true);
     assert.equal(vmodel.pathsOverlap('/work/app/', '/work/app'), true);
 
-    // Parity between view-model.js and app.js for shared helper definitions
-    const vmSrc = fs.readFileSync(path.join(rootDir, 'sidecars/panel/view-model.js'), 'utf8');
+    // Single source of truth: view-model.js is inlined ahead of app.js by main.mjs, not duplicated in app.js
     const appSrc = fs.readFileSync(path.join(rootDir, 'sidecars/panel/app.js'), 'utf8');
-    const extractNormalizedDecl = (src, name) => {
-      const re = new RegExp(`(?:^|\\n)(?:export\\s+)?(?:function\\s+${name}\\b|const\\s+${name}\\s*=)`);
-      const m = re.exec(src);
-      assert.ok(m, `Expected declaration for ${name}`);
-      const start = m.index + (m[0].startsWith('\n') ? 1 : 0);
-      let idx = start;
-      if (src.slice(start).includes('=>') && src.slice(start, start + 60).includes(`const ${name}`)) {
-        idx = src.indexOf('=>', start);
-      } else {
-        let p = src.indexOf('(', start);
-        let pDepth = 0;
-        for (; p < src.length; p++) {
-          if (src[p] === '(') pDepth++;
-          else if (src[p] === ')') {
-            pDepth--;
-            if (pDepth === 0) {
-              idx = p + 1;
-              break;
-            }
-          }
-        }
-      }
-      const openBrace = src.indexOf('{', idx);
-      assert.ok(openBrace !== -1, `Expected body brace for ${name}`);
-      let depth = 0;
-      let end = openBrace;
-      for (; end < src.length; end++) {
-        if (src[end] === '{') depth++;
-        else if (src[end] === '}') {
-          depth--;
-          if (depth === 0) {
-            end++;
-            break;
-          }
-        }
-      }
-      if (src[end] === ';') end++;
-      return src
-        .slice(start, end)
-        .replace(/^export\s+/, '')
-        .replace(/\/\*[\s\S]*?\*\//g, '')
-        .replace(/\s+/g, ' ')
-        .trim();
-    };
-    for (const fnName of ['stripEmojis', 'stripEmojiChars', 'timeAgo', 'normalizeWsUri', 'pathsOverlap', 'selectActiveRepo', 'goalText', 'sameRepo', 'jobView', 'auditAction', 'partitionJobs', 'proposalView']) {
-      assert.equal(
-        extractNormalizedDecl(appSrc, fnName),
-        extractNormalizedDecl(vmSrc, fnName),
-        `app.js and view-model.js must match for ${fnName}`
-      );
-    }
+    const mainSrc = fs.readFileSync(path.join(rootDir, 'sidecars/panel/main.mjs'), 'utf8');
+    assert.ok(!/(?:^|\n)function\s+selectActiveRepo\b/.test(appSrc), 'app.js must not duplicate selectActiveRepo from view-model.js');
+    assert.ok(!/(?:^|\n)function\s+auditAction\b/.test(appSrc), 'app.js must not duplicate auditAction from view-model.js');
+    assert.ok(!/const\s+SKIP_TAGS\s*=/.test(appSrc), 'app.js must not duplicate SKIP_TAGS from view-model.js');
+    assert.ok(mainSrc.includes("readLocal('view-model.js')") && mainSrc.includes("readLocal('app.js')"), 'main.mjs must inline view-model.js ahead of app.js');
   });
 
   // =========================================================================
@@ -193,22 +152,58 @@ async function main() {
   await runTest('sidecars/panel/standalone_sdk.mjs: token issuance, loopback protection, 401 unauthenticated guard', async () => {
     const sdkUrl = pathToFileURL(path.join(rootDir, 'sidecars/panel/standalone_sdk.mjs')).href;
     const { SidecarApp } = await import(sdkUrl);
+    const prevEnvToken = process.env.WATCHDOG_PANEL_TOKEN;
+    const expectedToken = 'standalone-sdk-test-token';
+    process.env.WATCHDOG_PANEL_TOKEN = expectedToken;
     const testApp = new SidecarApp();
     testApp.page('/', () => '<html><body>Antigravity Panel</body></html>');
     testApp.api('/api/test-secure', () => ({ ok: true }));
     testApp.api('/api/dashboard', () => ({ ok: true, activeRepos: [] }));
+    testApp.api('/api/sync', () => ({ ok: true }));
+    testApp.api('/api/sync', () => ({ ok: true }), 'GET');
+    testApp.api('/api/git-state', () => ({ ok: true }));
+    testApp.api('/api/git-state', () => ({ ok: true }), 'GET');
     const testServer = await testApp.run();
     const testPort = testServer.address().port;
 
     try {
-      // 1. GET / returns 200 and issues sidecar_token cookie
-      const getRes = await fetch(`http://127.0.0.1:${testPort}/`);
-      assert.equal(getRes.status, 200);
-      const setCookie = getRes.headers.get('set-cookie') || '';
-      assert.ok(setCookie.includes('sidecar_token='), 'GET / must issue sidecar_token cookie');
+      // 1. GET / without valid ?token= must NOT leak sidecar_token cookie
+      const getNoToken = await fetch(`http://127.0.0.1:${testPort}/`);
+      assert.equal(getNoToken.status, 200);
+      assert.equal(getNoToken.headers.get('set-cookie') || '', '', 'GET / without ?token= must not issue sidecar_token cookie');
+
+      const getWrongToken = await fetch(`http://127.0.0.1:${testPort}/?token=wrong`);
+      assert.equal(getWrongToken.status, 200);
+      assert.equal(getWrongToken.headers.get('set-cookie') || '', '', 'GET / with wrong ?token= must not issue sidecar_token cookie');
+
+      const getValidToken = await fetch(`http://127.0.0.1:${testPort}/?token=${expectedToken}`);
+      assert.equal(getValidToken.status, 200);
+      const setCookie = getValidToken.headers.get('set-cookie') || '';
+      assert.ok(setCookie.includes(`sidecar_token=${expectedToken}`), 'GET / with valid ?token= must issue sidecar_token cookie');
       const tokenMatch = setCookie.match(/sidecar_token=([^;]+)/);
       const cookieToken = tokenMatch ? tokenMatch[1] : null;
-      assert.ok(cookieToken, 'sidecar_token cookie value must be present');
+      assert.equal(cookieToken, expectedToken, 'sidecar_token cookie value must match token');
+
+      // 1b. Mutating /api/sync and /api/git-state require token on both GET and POST
+      for (const route of ['/api/sync', '/api/git-state']) {
+        for (const method of ['GET', 'POST']) {
+          const unauthRes = await fetch(`http://127.0.0.1:${testPort}${route}`, {
+            method,
+            headers: method === 'POST' ? { 'Content-Type': 'application/json' } : {},
+            body: method === 'POST' ? '{}' : undefined,
+          });
+          assert.equal(unauthRes.status, 401, `${method} ${route} without token must return 401`);
+          const authRes = await fetch(`http://127.0.0.1:${testPort}${route}`, {
+            method,
+            headers: {
+              ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+              'x-sidecar-token': cookieToken,
+            },
+            body: method === 'POST' ? '{}' : undefined,
+          });
+          assert.equal(authRes.status, 200, `${method} ${route} with valid token must return 200`);
+        }
+      }
 
       // 2. Safe read endpoint /api/dashboard allowed without token
       const dashRes = await fetch(`http://127.0.0.1:${testPort}/api/dashboard`, {
@@ -340,6 +335,11 @@ async function main() {
       });
       assert.equal(textPostRes.status, 415, 'Non-application/json POST body must return 415');
     } finally {
+      if (prevEnvToken === undefined) {
+        delete process.env.WATCHDOG_PANEL_TOKEN;
+      } else {
+        process.env.WATCHDOG_PANEL_TOKEN = prevEnvToken;
+      }
       testServer.close();
     }
   });
@@ -438,13 +438,56 @@ async function main() {
     assert.equal(testIsAllowedArtifactPath(path.join(mockWorkspace, '.antigravity', 'evil.sh')), false, 'Non-md/json must be disallowed');
     assert.equal(testIsAllowedArtifactPath(path.join(mockWatchdogDir, 'ls_env.json')), false, 'ls_env.json must be disallowed');
     assert.equal(testIsAllowedArtifactPath(path.join(mockWatchdogDir, 'state.json')), false, 'state.json must be disallowed');
+    assert.equal(testIsAllowedArtifactPath(path.join(mockWatchdogDir, 'worktrees', 'repo-abc', 'credentials.json')), false, 'worktree JSON files must be disallowed');
+    assert.equal(testIsAllowedArtifactPath(path.join(mockWatchdogDir, 'worktrees', 'repo-abc', 'README.md')), false, 'worktree Markdown files must be disallowed');
+    assert.equal(testIsAllowedArtifactPath(path.join(mockWatchdogDir, 'logs', 'agent.json')), false, 'log files must be disallowed');
+
+    const isWorktreeMatch = mainMjsRaw.match(/function isWatchdogWorktreePath\([^)]*\)\s*\{[\s\S]*?\n\}/);
+    assert.ok(isWorktreeMatch, 'isWatchdogWorktreePath must be extractable from main.mjs');
+    const testIsWatchdogWorktreePath = new Function(`${isWorktreeMatch[0]}; return isWatchdogWorktreePath;`)();
+    assert.equal(testIsWatchdogWorktreePath('C:\\Users\\dev\\.gemini\\antigravity\\watchdog\\worktrees\\repo-abc'), true, 'Windows backslash watchdog worktree path must be detected');
+    assert.equal(testIsWatchdogWorktreePath('C:\\Users\\dev\\.gemini\\antigravity\\.antigravity\\worktrees\\repo-abc'), true, 'Windows backslash .antigravity worktree path must be detected');
+    assert.equal(testIsWatchdogWorktreePath('/Users/dev/project/my-app'), false, 'Normal repo path must not match worktree check');
+
+    // Verify Fix 12 idle reconciliation predicates skip spawning Python when nothing is active
+    const reconcilePredsMatch = mainMjsRaw.match(/function needsJobReconcile[\s\S]*?function needsSynthesisReconcile\([^)]*\)\s*\{[\s\S]*?\n\}/);
+    assert.ok(reconcilePredsMatch, 'needsJobReconcile/needsExecutionReconcile/needsSynthesisReconcile must be extractable from main.mjs');
+    const { needsJobReconcile, needsExecutionReconcile, needsSynthesisReconcile } = new Function(
+      'existsSync', 'readFileSync',
+      `${reconcilePredsMatch[0]}; return { needsJobReconcile, needsExecutionReconcile, needsSynthesisReconcile };`
+    )(fs.existsSync, fs.readFileSync);
+
+    const recTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wd-rec-pred-'));
+    try {
+      assert.equal(needsJobReconcile({ jobs: [{ status: 'completed', verdict: 'PASS' }], active_watchdog_conversations: [] }), false);
+      assert.equal(needsJobReconcile({ jobs: [{ status: 'running' }] }), true);
+      assert.equal(needsJobReconcile({ jobs: [{ status: 'completed', verdict: 'FIXED_ON_BRANCH', fixes_committed: false, fixes_applied: false }] }), true);
+
+      const execIdle = path.join(recTmp, 'exec-idle.json');
+      const execRun = path.join(recTmp, 'exec-run.json');
+      const synthIdle = path.join(recTmp, 'synth-idle.json');
+      const synthRun = path.join(recTmp, 'synth-run.json');
+      fs.writeFileSync(execIdle, JSON.stringify({ executions: { p1: { status: 'completed' } } }));
+      fs.writeFileSync(execRun, JSON.stringify({ executions: { p1: { status: 'running' } } }));
+      fs.writeFileSync(synthIdle, JSON.stringify({ status: 'ready' }));
+      fs.writeFileSync(synthRun, JSON.stringify({ status: 'synthesizing' }));
+
+      assert.equal(needsExecutionReconcile(execIdle), false);
+      assert.equal(needsExecutionReconcile(execRun), true);
+      assert.equal(needsExecutionReconcile(path.join(recTmp, 'missing.json')), false);
+      assert.equal(needsSynthesisReconcile(synthIdle), false);
+      assert.equal(needsSynthesisReconcile(synthRun), true);
+      assert.equal(needsSynthesisReconcile(path.join(recTmp, 'missing-synth.json')), false);
+    } finally {
+      fs.rmSync(recTmp, { recursive: true, force: true });
+    }
   });
 
   // =========================================================================
   // 5. Frontend Panel app.js Runtime Simulation in VM Sandbox
   // =========================================================================
-  await runTest('sidecars/panel/app.js: hostMode, DOM synchronization, debounce guard, alreadyRunning mutex, AgentAPI response unwrap', async () => {
-    const appJsCode = fs.readFileSync(path.join(rootDir, 'sidecars/panel/app.js'), 'utf8');
+  await runTest('sidecars/panel/app.js: DOM synchronization, debounce guard, alreadyRunning mutex, AgentAPI response unwrap', async () => {
+    const appJsCode = loadPanelBundleCode();
 
     const elements = new Map();
     function createMockElement(id) {
@@ -601,9 +644,6 @@ async function main() {
     vm.createContext(sandbox);
     vm.runInContext(appJsCode, sandbox);
 
-    // Verify hostMode evaluates to 'antigravity'
-    assert.equal(sandbox.window.hostMode, 'antigravity', `window.hostMode must be 'antigravity', got: ${sandbox.window.hostMode}`);
-
     // Call init / syncGit
     await sandbox.init();
     await new Promise((r) => setTimeout(r, 50));
@@ -649,6 +689,27 @@ async function main() {
     assert.ok(mdProtoRel.includes('rel="noopener noreferrer"'), 'External links must include rel="noopener noreferrer"');
     const mdFileLink = sandbox.parseInlineMd('[file](file:///Users/test/a.md)');
     assert.ok(mdFileLink.includes('class="file-link"') && !mdFileLink.includes('onclick='), 'file:// link must avoid inline onclick');
+
+    // Test renderMarkdown formatting & XSS escaping (Fix 13)
+    const renderedMd = sandbox.renderMarkdown([
+      '# Title <script>alert(1)</script>',
+      '> [!NOTE]',
+      '> Important note',
+      '| Col | Val |',
+      '| --- | --- |',
+      '| a | `b` |',
+      '- [x] Done task',
+      '```js',
+      'const x = "<b>bold</b>";',
+      '```',
+      '[xss](javascript:alert(1))',
+    ].join('\n'));
+    assert.ok(renderedMd.includes('<h1>Title &lt;script&gt;alert(1)&lt;/script&gt;</h1>'), 'Heading must escape script tags');
+    assert.ok(renderedMd.includes('<div class="md-alert-title">Note</div>'), 'GitHub alert blockquote must render alert title');
+    assert.ok(renderedMd.includes('<table class="md-table"><tbody>') && renderedMd.includes('<td><code>b</code></td>'), 'Markdown table must render cells');
+    assert.ok(renderedMd.includes('type="checkbox" disabled checked'), 'Checklist item must render checked box');
+    assert.ok(renderedMd.includes('&lt;b&gt;bold&lt;/b&gt;'), 'Fenced code block must HTML-escape tags');
+    assert.ok(!renderedMd.includes('href="javascript:'), 'javascript: link must be neutralized');
   });
 
   // =========================================================================
@@ -1303,17 +1364,33 @@ with tempfile.TemporaryDirectory() as tmp_appdata_str:
       assert.equal(applied.fixes_committed, false, 'applied fix must not regain fixes_committed');
       assert.equal(applied.fix_branch, null, 'applied fix must not regain a deleted fix branch');
 
-      // auth: mutating routes need a token
+      // auth: GET / only issues cookie with valid ?token=, and mutating routes need a token
+      const rawHomeNoTok = await fetch(`${baseUrl}/`);
+      assert.equal(rawHomeNoTok.status, 200);
+      assert.equal(rawHomeNoTok.headers.get('set-cookie') || '', '', 'GET / without ?token= must not set sidecar_token cookie');
+      const rawHomeWithTok = await fetch(`${baseUrl}/?token=${token}`);
+      assert.equal(rawHomeWithTok.status, 200);
+      assert.ok((rawHomeWithTok.headers.get('set-cookie') || '').includes(`sidecar_token=${token}`), 'GET /?token= must set sidecar_token cookie');
+
+      assert.equal((await call('/api/sync', {}, { method: 'GET', auth: false })).status, 401, 'GET /api/sync without token must return 401');
+      assert.equal((await call('/api/sync', { repoPath: realRepo }, { method: 'GET' })).status, 200, 'GET /api/sync with token must return 200');
+      assert.equal((await call('/api/git-state', { repoPath: realRepo }, { auth: false })).status, 401, 'POST /api/git-state without token must return 401');
+      assert.equal((await call('/api/git-state', { repoPath: realRepo })).status, 200, 'POST /api/git-state with token must return 200');
+
       assert.equal((await call('/api/archive-job', { jobId: 'applied' }, { auth: false })).status, 401);
       const arch = await call('/api/archive-job', { jobId: 'applied', archived: true });
       assert.equal(arch.status, 200);
       assert.equal(readState().jobs.find((j) => j.id === 'applied').archived, true);
 
-      // confinement: credentials cache and state are never served; watchdog artifacts are
+      // confinement: credentials cache, state, worktrees, and logs are never served; top-level watchdog artifacts are
       const env = await call('/api/report', { reportPath: path.join(wdDir, 'ls_env.json') });
       assert.equal(env.json.exists, false, 'ls_env.json must not be readable');
       const st = await call('/api/report', { reportPath: path.join(wdDir, 'state.json') });
       assert.equal(st.json.exists, false, 'state.json must not be readable');
+      fs.mkdirSync(path.join(wdDir, 'worktrees', 'repo-1234567'), { recursive: true });
+      fs.writeFileSync(path.join(wdDir, 'worktrees', 'repo-1234567', 'credentials.json'), '{"secret":"leak"}');
+      const wtCreds = await call('/api/report', { reportPath: path.join(wdDir, 'worktrees', 'repo-1234567', 'credentials.json') });
+      assert.equal(wtCreds.json.exists, false, 'worktree JSON files must not be readable via /api/report');
       const note = await call('/api/report', { reportPath: path.join(wdDir, 'public-note.md') });
       assert.equal(note.json.exists, true);
 
@@ -1342,6 +1419,22 @@ with tempfile.TemporaryDirectory() as tmp_appdata_str:
       assert.equal(badTrig.status, 400, 'Unsafe leading-dash sha on /api/trigger must return 400');
       const badApply = await call('/api/apply-fix', { repoPath: realRepo, sha: '../bad' });
       assert.equal(badApply.status, 400, 'Unsafe sha on /api/apply-fix must return 400');
+
+      // saveStatePatch safety: corrupt state is backed up before recovery, and I/O read errors return 500
+      const stateFile = path.join(wdDir, 'state.json');
+      fs.writeFileSync(stateFile, '{corrupt');
+      const corruptArch = await call('/api/archive-job', { jobId: 'applied', archived: false });
+      assert.equal(corruptArch.status, 200, 'Corrupt state.json should recover after backup');
+      const backupFiles = fs.readdirSync(wdDir).filter((f) => f.startsWith('state.json.corrupt.'));
+      assert.ok(backupFiles.length >= 1, 'Corrupt state.json backup file must be created');
+      assert.equal(fs.readFileSync(path.join(wdDir, backupFiles[0]), 'utf8'), '{corrupt');
+      assert.ok(Array.isArray(readState().jobs), 'Recovered state.json must be valid JSON');
+
+      fs.rmSync(stateFile, { force: true });
+      fs.mkdirSync(stateFile);
+      const readErrArch = await call('/api/archive-job', { jobId: 'applied', archived: true });
+      assert.equal(readErrArch.status, 500, 'Unreadable state.json (EISDIR) must return HTTP 500 instead of succeeding');
+      assert.equal(fs.statSync(stateFile).isDirectory(), true, 'Unreadable state.json directory must not be overwritten');
     } finally {
       child.kill();
       fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -1355,8 +1448,9 @@ with tempfile.TemporaryDirectory() as tmp_appdata_str:
     const pyOut = execFileSync('python3', [
       '-c',
       `
-import sys, os, json, subprocess, tempfile, shutil
+import sys, os, json, subprocess, tempfile, shutil, threading, time
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, ${JSON.stringify(rootDir)})
 import scripts.watchdog_ctl as ctl
@@ -1476,6 +1570,115 @@ with tempfile.TemporaryDirectory() as tmp_str:
     no_comment_res = ctl.send_comment_to_running_audit(repo_root=repo, comment="No active job")
     assert no_comment_res.get("ok") is False
 
+    # 5. Windows worktree path exclusion (Fix 10)
+    assert ctl._is_watchdog_worktree_path("C:\\\\Users\\\\dev\\\\.gemini\\\\antigravity\\\\watchdog\\\\worktrees\\\\repo-123") is True
+    assert ctl._is_watchdog_worktree_path("C:\\\\Users\\\\dev\\\\code\\\\app") is False
+
+    # 6. send_comment_to_running_audit repo scoping and completed job-id rejection (Fix 5)
+    repo_b = tmp / "repo_b"
+    repo_b.mkdir()
+    _git(repo_b, "init")
+    _git(repo_b, "checkout", "-B", "main")
+    _git(repo_b, "config", "user.email", "t@example.com")
+    _git(repo_b, "config", "user.name", "T")
+    (repo_b / "b.py").write_text("b = 1\\n", encoding="utf-8")
+    _git(repo_b, "add", ".")
+    _git(repo_b, "commit", "-m", "feat: repo b commit")
+    sha_b = _git(repo_b, "rev-parse", "HEAD").stdout.strip()
+    job_b = ctl.queue_commit(repo_b, sha_b, dispatch_now=False, force=True)
+    assert job_b is not None
+    wrong_repo_comment = ctl.send_comment_to_running_audit(repo_root=repo, comment="Must not hit repo B")
+    assert wrong_repo_comment.get("ok") is False, f"Expected failure when queried repo is idle: {wrong_repo_comment}"
+    b_job_after = next(j for j in ctl.load_state()["jobs"] if j["id"] == job_b["id"])
+    assert not b_job_after.get("user_comment"), "Repo B job must not receive Repo A comment"
+    completed_job_id = f"{ctl.repo_slug(repo)}-{sha2[:7]}"
+    done_comment = ctl.send_comment_to_running_audit(repo_root=repo, comment="Dead job note", job_id=completed_job_id)
+    assert done_comment.get("ok") is False, f"Completed job_id must not accept comments: {done_comment}"
+    ctl.complete_job(repo_b, sha_b, "PASS", "done")
+
+    # 7. continue_job must not fall back to unrelated commits when --sha or --job-id misses (Fix 9)
+    miss_sha = ctl.continue_job(repo_root=repo, sha="deadbee")
+    assert miss_sha.get("ok") is False, f"continue_job with unknown sha must fail: {miss_sha}"
+    miss_id = ctl.continue_job(repo_root=repo, job_id="nonexistent-job-id")
+    assert miss_id.get("ok") is False, f"continue_job with unknown job_id must fail: {miss_id}"
+
+    # 8. sync_git_history preserves existing repos added concurrently during scan (Fix 11)
+    repo_c = tmp / "repo_c"
+    repo_c.mkdir()
+    orig_inspect = ctl.inspect_repo_details
+    injected = {"done": False}
+    def inspect_with_concurrent_add(r):
+        res = orig_inspect(r)
+        if not injected["done"] and ctl.is_same_repo_path(r, repo):
+            injected["done"] = True
+            with ctl.StateLock():
+                st_c = ctl.load_state()
+                st_c.setdefault("repos", {})[str(repo_c)] = {"name": "repo_c", "baseline_sha": "abc"}
+                ctl.save_state(st_c)
+        return res
+    with patch.object(ctl, "inspect_repo_details", side_effect=inspect_with_concurrent_add):
+        ctl.sync_git_history([str(repo)])
+    repos_after_sync = ctl.load_state()["repos"]
+    assert any(ctl.is_same_repo_path(k, repo_c) for k in repos_after_sync), f"Concurrently added repo_c was dropped: {repos_after_sync}"
+
+    # 9. execute_plan_in_agent mutex reservation, rollback, and reconcile CAS (Fix 7)
+    ns_dir = repo / ".antigravity" / "next_steps"
+    ns_dir.mkdir(parents=True, exist_ok=True)
+    plan_file = ns_dir / "plan-1-test.md"
+    plan_file.write_text("# Implementation Plan: Test\\n", encoding="utf-8")
+    (ns_dir / "proposals.json").write_text(json.dumps({
+        "proposals": [{
+            "id": "prop-1-test",
+            "title": "Test Concurrent Execution",
+            "planFile": ".antigravity/next_steps/plan-1-test.md",
+            "planPath": str(plan_file),
+        }]
+    }), encoding="utf-8")
+
+    # 9a. Failed spawn rolls back reserved slot
+    with patch.object(ctl, "spawn_plan_agent", return_value=None):
+        fail_exec = ctl.execute_plan_in_agent(repo, "prop-1-test", spawn_agent=True)
+        assert fail_exec.get("ok") is True and fail_exec.get("execution") is None
+    assert "prop-1-test" not in ctl.load_execution_state(repo).get("executions", {}), "Failed spawn must roll back reserved running slot"
+
+    # 9b. Two concurrent callers: only one spawns, second hits alreadyRunning
+    spawn_calls = []
+    barrier = threading.Event()
+    def slow_spawn(r, t, md):
+        spawn_calls.append(t)
+        barrier.wait(timeout=2.0)
+        return "conv-concurrent-1"
+    results = []
+    def run_exec():
+        results.append(ctl.execute_plan_in_agent(repo, "prop-1-test", spawn_agent=True))
+    with patch.object(ctl, "spawn_plan_agent", side_effect=slow_spawn), patch.object(ctl, "is_conversation_active", return_value=True):
+        t1 = threading.Thread(target=run_exec)
+        t2 = threading.Thread(target=run_exec)
+        t1.start()
+        time.sleep(0.1)
+        t2.start()
+        t2.join(timeout=3.0)
+        barrier.set()
+        t1.join(timeout=3.0)
+    assert len(spawn_calls) == 1, f"Expected exactly 1 spawn_plan_agent call under concurrency, got {len(spawn_calls)}"
+    assert any(r.get("ok") is True and r.get("conversationId") == "conv-concurrent-1" for r in results), results
+    assert any(r.get("alreadyRunning") is True for r in results), results
+
+    # 9c. reconcile_executions CAS does not overwrite a newer startedAt written while reconciling
+    orig_is_active = ctl.is_conversation_active
+    def bump_started_at(cid, max_age_seconds=900):
+        ctl.mark_execution_running(repo, "prop-1-test", "conv-newer-2", "Test Concurrent Execution")
+        return False
+    with patch.object(ctl, "is_conversation_active", side_effect=bump_started_at):
+        rec_out = ctl.reconcile_executions(repo)
+    assert rec_out["executions"]["prop-1-test"]["status"] == "running", "reconcile_executions must not clobber newer execution start"
+    assert rec_out["executions"]["prop-1-test"]["conversationId"] == "conv-newer-2"
+
+    # 9d. Modular prompt path points to scripts/watchdog_ctl.py entrypoint (Fix 16)
+    prompt_out = ctl.build_watchdog_prompt(job_b)
+    assert f"{chr(34)}{ctl.CTL_SCRIPT_PATH}{chr(34)} complete" in prompt_out, f"Expected CTL_SCRIPT_PATH in prompt: {prompt_out}"
+    assert "scripts/watchdog_ctl.py" in str(ctl.CTL_SCRIPT_PATH)
+
 print("GIT_FIX_SAFETY_OK")
       `,
     ], { encoding: 'utf8', env: { ...process.env, WATCHDOG_DISABLE_AGENTAPI: '1', PYTHONDONTWRITEBYTECODE: '1' } });
@@ -1592,6 +1795,79 @@ with tempfile.TemporaryDirectory() as tmp_str:
     finally:
         ctl.CONVERSATION_SUMMARIES_DB = old_db
 
+    # 5. deep_analyze_codebase skips vendor/ and Pods/ directories (Fix 15)
+    vendor_dir = logic_repo / "vendor"
+    vendor_dir.mkdir(exist_ok=True)
+    (vendor_dir / "lib.py").write_text("# TODO: vendor noise\\n", encoding="utf-8")
+    pods_dir = logic_repo / "Pods"
+    pods_dir.mkdir(exist_ok=True)
+    (pods_dir / "pod.js").write_text("// FIXME: pod noise\\n", encoding="utf-8")
+    ca_res = ctl.deep_analyze_codebase(logic_repo)
+    assert not any("vendor/" in p or "Pods/" in p for p in ca_res["all_source_files"]), f"vendor/Pods must be skipped: {ca_res['all_source_files']}"
+    assert not any("vendor noise" in t["text"] or "pod noise" in t["text"] for t in ca_res["todos"]), f"vendor/Pods TODOs must be skipped: {ca_res['todos']}"
+
+    # 6. prune_stale_worktrees protects running jobs, removes abandoned dirs, and unlinks symlinks safely (Fix 13)
+    protected_wt = ctl.WORKTREES_DIR / "active-wt"
+    abandoned_wt = ctl.WORKTREES_DIR / "abandoned-wt"
+    outside_target = tmp / "outside-keep"
+    protected_wt.mkdir(parents=True, exist_ok=True)
+    abandoned_wt.mkdir(parents=True, exist_ok=True)
+    outside_target.mkdir(parents=True, exist_ok=True)
+    (outside_target / "important.txt").write_text("keep", encoding="utf-8")
+    sym_wt = ctl.WORKTREES_DIR / "sym-escape"
+    os.symlink(str(outside_target), str(sym_wt))
+    with ctl.StateLock():
+        st_pw = ctl.default_state()
+        st_pw["jobs"] = [{"id": "run-wt", "status": "running", "worktree_path": str(protected_wt)}]
+        ctl.save_state(st_pw)
+    prune_res = ctl.prune_stale_worktrees(max_age_hours=0.0)
+    assert protected_wt.exists(), "Running job worktree must remain protected even at max_age_hours=0"
+    assert not abandoned_wt.exists(), "Abandoned worktree must be removed"
+    assert not sym_wt.is_symlink(), "Symlink inside WORKTREES_DIR must be unlinked"
+    assert (outside_target / "important.txt").exists(), "Symlink target outside WORKTREES_DIR must never be deleted"
+
+    # 7. invoke_agentapi stubbing, --title sanitization, language_server prefix, and error logging (Fix 13)
+    bin_dir = tmp / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    stub_bin = bin_dir / "agentapi"
+    ls_stub_bin = bin_dir / "language_server_macos"
+    stub_code = """#!/usr/bin/env python3
+import json, sys
+if "fail-cmd" in sys.argv:
+    print("simulated agentapi failure", file=sys.stderr)
+    sys.exit(2)
+print(json.dumps({"argv": sys.argv[1:]}))
+"""
+    for sb in (stub_bin, ls_stub_bin):
+        sb.write_text(stub_code, encoding="utf-8")
+        os.chmod(str(sb), 0o755)
+    old_disable = os.environ.get("WATCHDOG_DISABLE_AGENTAPI")
+    old_exe = os.environ.get("ANTIGRAVITY_AGENTAPI_EXE")
+    try:
+        os.environ["WATCHDOG_DISABLE_AGENTAPI"] = "1"
+        assert ctl.invoke_agentapi(["new-conversation", "hi"], cwd=logic_repo) is None
+        os.environ["WATCHDOG_DISABLE_AGENTAPI"] = "0"
+        os.environ["ANTIGRAVITY_AGENTAPI_EXE"] = str(stub_bin)
+        p_ok = ctl.invoke_agentapi(["new-conversation", "--title=Line1" + chr(10) + "Line2", "prompt body"], cwd=logic_repo)
+        assert p_ok is not None and p_ok.returncode == 0
+        parsed_argv = json.loads(p_ok.stdout)["argv"]
+        assert parsed_argv[1] == "--title=Line1 Line2", f"Expected newline-sanitized title: {parsed_argv}"
+        os.environ["ANTIGRAVITY_AGENTAPI_EXE"] = str(ls_stub_bin)
+        p_ls = ctl.invoke_agentapi(["send-message", "cid-1", "hello"], cwd=logic_repo)
+        assert p_ls is not None and json.loads(p_ls.stdout)["argv"][0] == "agentapi"
+        p_err = ctl.invoke_agentapi(["fail-cmd"], cwd=logic_repo)
+        assert p_err is not None and p_err.returncode == 2
+        assert "simulated agentapi failure" in (ctl.LOGS_DIR / "agentapi.log").read_text(encoding="utf-8")
+    finally:
+        if old_disable is None:
+            os.environ.pop("WATCHDOG_DISABLE_AGENTAPI", None)
+        else:
+            os.environ["WATCHDOG_DISABLE_AGENTAPI"] = old_disable
+        if old_exe is None:
+            os.environ.pop("ANTIGRAVITY_AGENTAPI_EXE", None)
+        else:
+            os.environ["ANTIGRAVITY_AGENTAPI_EXE"] = old_exe
+
 print("STATE_AND_NS_OK")
       `,
     ], { encoding: 'utf8', env: { ...process.env, WATCHDOG_DISABLE_AGENTAPI: '1', PYTHONDONTWRITEBYTECODE: '1' } });
@@ -1662,7 +1938,7 @@ print("STATE_AND_NS_OK")
   // 11. Frontend applyFix Double-Click Mutex & Repo-Switch Cleanup
   // =========================================================================
   await runTest('sidecars/panel/app.js: applyFix double-click mutex and resetRepoTransientUI cleanup', async () => {
-    const appJsCode = fs.readFileSync(path.join(rootDir, 'sidecars/panel/app.js'), 'utf8');
+    const appJsCode = loadPanelBundleCode();
     const elements = new Map();
     const mkEl = (id) => {
       const el = {
@@ -1677,11 +1953,16 @@ print("STATE_AND_NS_OK")
     for (const id of ['report-card', 'ns-goal-edit-form', 'ns-goal-view', 'plan-modal', 'toast']) mkEl(id);
 
     let applyCalls = 0;
+    let triggerCalls = 0;
+    let cancelSynthCalls = [];
     let resolveApply;
+    let triggerResponse = { ok: true };
+    let resolveRefresh = null;
+    const elementsMap = elements;
     const sandbox = {
       window: null,
       document: {
-        getElementById: (id) => elements.get(id) || mkEl(id),
+        getElementById: (id) => elementsMap.get(id) || mkEl(id),
         addEventListener() {},
         documentElement: mkEl('html'),
         hidden: false,
@@ -1698,10 +1979,21 @@ print("STATE_AND_NS_OK")
       console: { log() {}, warn() {}, error() {} },
       sidecar: {
         getWorkspaceUris: async () => [],
-        fetch: async (url) => {
+        fetch: async (url, opts = {}) => {
           if (url.includes('/api/apply-fix')) {
             applyCalls++;
             return await new Promise((res) => { resolveApply = res; });
+          }
+          if (url.includes('/api/trigger')) {
+            triggerCalls++;
+            return { ok: true, status: 200, json: async () => triggerResponse };
+          }
+          if (url.includes('/api/next-steps/refresh')) {
+            return await new Promise((res) => { resolveRefresh = res; });
+          }
+          if (url.includes('/api/next-steps/cancel')) {
+            cancelSynthCalls.push(opts.body);
+            return { ok: true, status: 200, json: async () => ({ ok: true, proposals: [] }) };
           }
           return { ok: true, status: 200, json: async () => ({ ok: true, activeRepos: [], jobs: [] }) };
         },
@@ -1753,6 +2045,64 @@ print("STATE_AND_NS_OK")
     assert.equal(elements.get('ns-goal-edit-form').hidden, true);
     assert.equal(elements.get('ns-goal-view').hidden, false);
     assert.equal(elements.get('plan-modal').hidden, true);
+
+    // Fix 4: runAudit must refuse when latest commit is already audited (action.kind === 'none')
+    const repoA = {
+      repoPath: '/tmp/repo-a',
+      repoName: 'repo-a',
+      branch: 'main',
+      head: { sha: 'aaaa1111', shortSha: 'aaaa111', subject: 'init' },
+      youngestCommit: { sha: 'aaaa1111', shortSha: 'aaaa111', subject: 'init' },
+      proposals: [],
+      executions: {},
+      synthesizing: false,
+    };
+    const repoB = {
+      repoPath: '/tmp/repo-b',
+      repoName: 'repo-b',
+      branch: 'main',
+      head: { sha: 'bbbb2222', shortSha: 'bbbb222', subject: 'feat b' },
+      youngestCommit: { sha: 'bbbb2222', shortSha: 'bbbb222', subject: 'feat b' },
+      proposals: [],
+      executions: {},
+      synthesizing: false,
+    };
+    sandbox.renderDashboard({
+      ok: true,
+      activeRepos: [repoA, repoB],
+      jobs: [{ id: 'j-done', repo_path: '/tmp/repo-a', sha: 'aaaa1111', short_sha: 'aaaa111', status: 'completed', verdict: 'PASS' }],
+    });
+    elements.get('input-audit-comment').value = 'accidental enter press';
+    triggerCalls = 0;
+    await sandbox.runAudit();
+    assert.equal(triggerCalls, 0, 'runAudit must not call /api/trigger for already-audited commit');
+    assert.equal(elements.get('input-audit-comment').value, 'accidental enter press', 'Comment input must not be cleared when trigger is skipped');
+
+    // Fix 6 client: failed alreadyRunning comment delivery must keep comment text
+    sandbox.renderDashboard({
+      ok: true,
+      activeRepos: [repoA, repoB],
+      jobs: [{ id: 'j-run', repo_path: '/tmp/repo-a', sha: 'aaaa1111', short_sha: 'aaaa111', status: 'running', verdict: 'PENDING' }],
+    });
+    // Force trigger branch by simulating an un-synced active running job server-side
+    sandbox.renderDashboard({ ok: true, activeRepos: [repoA, repoB], jobs: [] });
+    elements.get('input-audit-comment').value = 'keep this note on error';
+    triggerResponse = { ok: false, alreadyRunning: true, commentSent: false, shortSha: 'aaaa111', error: 'Delivery failed' };
+    await sandbox.runAudit();
+    assert.equal(triggerCalls, 1);
+    assert.equal(elements.get('input-audit-comment').value, 'keep this note on error', 'Failed comment forwarding must preserve comment input');
+
+    // Fix 8: switching repos during synthesis refresh hides Stop on Repo B and avoids cancelling Repo B
+    sandbox.renderDashboard({ ok: true, activeRepos: [repoA, repoB], jobs: [] });
+    const refreshPromise = sandbox.refreshProposals(false);
+    await new Promise((r) => setTimeout(r, 10));
+    sandbox.renderDashboard({ ok: true, activeRepos: [repoB], jobs: [] });
+    assert.equal(elements.get('btn-cancel-synthesis-header').hidden, true, 'Stop button must be hidden on non-refreshing Repo B');
+    assert.equal(elements.get('btn-refresh-proposals').classList.classes.has('spinning'), false, 'Refresh spinner must be removed on Repo B');
+    await sandbox.cancelNextStepsRefresh();
+    assert.equal(cancelSynthCalls.length, 0, 'Cancelling while viewing Repo B must not send cancel for Repo B');
+    resolveRefresh({ ok: true, status: 'ready', proposals: [{ id: 'prop-1', title: 'Done' }] });
+    await refreshPromise;
   });
 
   // =========================================================================

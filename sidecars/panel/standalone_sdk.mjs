@@ -106,15 +106,14 @@ export class SidecarApp {
         }
       }
 
-      const isSafeEndpoint = req.method === 'GET' || [
-        '/api/dashboard',
-        '/api/git-state',
-        '/api/git_state',
-        '/api/health',
-      ].includes(url.pathname);
+      const hasValidToken = candidates.some((c) => this.#matchesToken(c));
+      const MUTATING_PATHS = new Set(['/api/sync', '/api/git-state', '/api/git_state']);
+      const isSafeEndpoint =
+        (req.method === 'GET' && !MUTATING_PATHS.has(url.pathname)) ||
+        (req.method === 'POST' && ['/api/dashboard', '/api/health'].includes(url.pathname));
 
-      // Like the real SDK, non-GET mutating calls need the token; reads and status queries are open on loopback.
-      if (!isSafeEndpoint && !candidates.some((c) => this.#matchesToken(c))) {
+      // Like the real SDK, mutating calls need the token; reads and status queries are open on loopback.
+      if (!isSafeEndpoint && !hasValidToken) {
         res.writeHead(401, { ...SECURITY_HEADERS, 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'unauthorized' }));
         return;
@@ -122,12 +121,14 @@ export class SidecarApp {
 
       if (req.method === 'GET' && this.#pages.has(url.pathname)) {
         const content = await this.#pages.get(url.pathname)();
-        const cookieHeaderVal = `sidecar_token=${this.#token}; Path=/; HttpOnly; SameSite=Strict`;
+        const authHeaders = hasValidToken
+          ? { 'Set-Cookie': `sidecar_token=${this.#token}; Path=/; HttpOnly; SameSite=Strict` }
+          : {};
         if (content instanceof Response) {
           res.writeHead(content.status || 200, {
             ...SECURITY_HEADERS,
             'Content-Type': content.contentType,
-            'Set-Cookie': cookieHeaderVal,
+            ...authHeaders,
             ...content.headers
           });
           res.end(content.body);
@@ -136,7 +137,7 @@ export class SidecarApp {
         res.writeHead(200, {
           ...SECURITY_HEADERS,
           'Content-Type': url.pathname.endsWith('.js') ? 'application/javascript' : 'text/html',
-          'Set-Cookie': cookieHeaderVal,
+          ...authHeaders,
         });
         res.end(content);
         return;
