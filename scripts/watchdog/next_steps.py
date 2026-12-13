@@ -548,6 +548,15 @@ def deep_analyze_codebase(repo_root: Path, head_sha: str = "HEAD") -> Dict[str, 
 
 
 def _sync_goal_to_proposals(ns_dir: Path, goal_data: Dict[str, Any]) -> None:
+    state_file = ns_dir / "synthesis_state.json"
+    if state_file.exists():
+        try:
+            state_data = json.loads(state_file.read_text(encoding="utf-8"))
+            if state_data.get("status") == "synthesizing":
+                return
+        except Exception:
+            pass
+
     proposals_file = ns_dir / "proposals.json"
     if proposals_file.exists():
         try:
@@ -1410,6 +1419,7 @@ def complete_synthesis(repo_root: Path) -> Dict[str, Any]:
     state_data["status"] = "ready"
     state_data["completedAt"] = _state.now_iso()
     _state.atomic_write_json(state_file, state_data)
+    _sync_goal_to_proposals(ns_dir, load_goal(repo_root))
 
     if conv_id:
         _agent.remove_active_conversation(conv_id)
@@ -1538,8 +1548,15 @@ def check_synthesis_status(repo_root: Path) -> Dict[str, Any]:
                         )
                         if is_newer:
                             p_data = json.loads(proposals_file.read_text(encoding="utf-8"))
+                            generated_at = p_data.get("generatedAt")
+                            generated_ts = 0.0
+                            if generated_at:
+                                try:
+                                    generated_ts = datetime.datetime.fromisoformat(generated_at).timestamp()
+                                except (TypeError, ValueError, OverflowError):
+                                    pass
                             p_list = _normalize_proposals_list(p_data.get("proposals", []), repo_root)
-                            if len(p_list) > 0:
+                            if generated_ts > started_ts and len(p_list) > 0:
                                 proposals_fresh = True
                     except Exception as p_exc:
                         proposals_parse_error = str(p_exc)
