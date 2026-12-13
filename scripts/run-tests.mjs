@@ -1764,15 +1764,31 @@ with tempfile.TemporaryDirectory() as tmp_str:
     assert len(ns_res.get("proposals", [])) == 4, f"Logic-only repo must produce 4 proposals: {len(ns_res.get('proposals', []))}"
 
     ns_dir = logic_repo / ".antigravity" / "next_steps"
+    proposals_file = ns_dir / "proposals.json"
+    proposals_mtime_before_goal = proposals_file.stat().st_mtime
     ctl.atomic_write_json(ns_dir / "synthesis_state.json", {
         "status": "synthesizing",
         "startedAt": ctl.now_iso(),
-        "baselineProposalsMtime": (ns_dir / "proposals.json").stat().st_mtime,
+        "baselineProposalsMtime": proposals_mtime_before_goal,
         "commitSha": "a" * 40,
         "shortSha": "aaaaaaa",
     })
+
+    # A goal update during synthesis must not rewrite stale proposals or appear to complete synthesis.
+    goal_res = ctl.save_goal_override(logic_repo, "Keep active synthesis running")
+    assert proposals_file.stat().st_mtime == proposals_mtime_before_goal
+    proposal_data = json.loads(proposals_file.read_text(encoding="utf-8"))
+    proposal_data["goal"] = goal_res
+    ctl.atomic_write_json(proposals_file, proposal_data)
+    chk_goal_race = ctl.check_synthesis_status(logic_repo)
+    assert chk_goal_race["synthesizing"] is True, f"Goal synchronization must not finish synthesis: {chk_goal_race}"
+
     mutex_res = ctl.dispatch_synthesis_agent(logic_repo)
     assert mutex_res.get("alreadyRunning") is True, f"Expected alreadyRunning mutex, got {mutex_res}"
+
+    ctl.complete_synthesis(logic_repo)
+    completed_proposals = json.loads(proposals_file.read_text(encoding="utf-8"))
+    assert completed_proposals["goal"]["goal"] == goal_res["goal"], "Latest goal must be synchronized after synthesis completes"
 
     # Malformed proposals.json when synthesizer is stopped transitions cleanly to failed
     (ns_dir / "proposals.json").write_text("{broken json", encoding="utf-8")
